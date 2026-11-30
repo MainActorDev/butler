@@ -1,6 +1,27 @@
 ## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout)
 
 ### Added
+- **Pictures in chat** — a user message may carry pictures beside its text. The
+  POST body takes `images: [{ data: <base64>, mimeType, name? }]`; the host sets
+  `ConversationDeps.images = { maxPerMessage?, maxBytes?, mimeTypes? }` (absent =
+  pictures refused with 400 `IMAGES_NOT_SUPPORTED`; a failing picture is 400
+  `IMAGE_REJECTED`). Pictures ride the loop as `ProviderMessage.parts`
+  (`ImagePart[]`, user turns only): OpenAI-compatible providers send them as
+  `image_url` data-URL content parts, the Anthropic provider as base64 image
+  blocks, claude-cli (text only) sees a `[image: name]` placeholder. A registry
+  member may set `image: true` (`ModelDef.image` / `ModelDefV1.image`); a call
+  that carries pictures runs only on flagged members, and when none is flagged the
+  chain is unchanged (the host decides, never a silent skip). `LoopDeps.images`
+  and `LoopDeps.maxImagesPerTurn` (default 6) keep the newest pictures per
+  provider call; older ones become `[image omitted: name]` in the text. Rows keep
+  them in a new `butler_messages.parts_json` column (`ALTER … ADD COLUMN IF NOT
+  EXISTS` on `migrate()`; SQLite adds it guarded) — `content` stays the text.
+  `GET /api/agent/sessions/:id` summarizes pictures as `images: [{ mimeType,
+  bytes, name? }]` and never the bytes; `GET /api/agent/sessions/:id/messages/
+  :messageId/images/:n` serves one picture with its mime type. Steers, queued
+  messages, detached sends and hosts with an execution authority or an event sink
+  refuse pictures (those paths carry text). Text-only turns are byte-identical to
+  before.
 - **Host-owned steering** (`ConversationDeps.takeSteering(sessionId)`) — a host that runs
   without an execution authority (e.g. Postgres storage) can steer a running turn: the transport
   asks it at each tool boundary, and each returned item joins the turn as a user message, stored

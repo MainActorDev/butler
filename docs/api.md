@@ -106,6 +106,12 @@ await mountMcp(app, { registry, policy: DRAFT, serverInfo: { name, version } });
 - Conversation API: `POST /api/agent/sessions`, `GET /:id`, `POST /:id/messages`
   (returns `{ turn: { ok, answer?, error?, code?, tokens, hops } }`). Sessions
   resume from rows alone.
+- Pictures: `POST /:id/messages` accepts `images: [{ data: <base64>, mimeType,
+  name? }]` when the host sets `ConversationDeps.images` (count/size/mime policy).
+  They ride the model call as `ProviderMessage.parts`; rows keep them in
+  `butler_messages.parts_json`; `GET /:id` lists them as `images: [{ mimeType,
+  bytes, name? }]` (never bytes) and `GET /:id/messages/:messageId/images/:n`
+  serves one picture. Text-only hosts and turns are unchanged.
 - Turn events (`turn.start`, `provider.response`, `tool.call`, `tool.result`,
   `turn.end`, `turn.error`) flow to your `emit` sink — wire it to YOUR WebSocket
   bus (`butler.*` naming convention). No SSE anywhere.
