@@ -14,7 +14,7 @@
  *  the hard fallback after a grace period (a SIGTERM'd turn is LOST). */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { ProviderError } from './types.ts';
+import { ProviderError, messageText } from './types.ts';
 import type { Provider, ProviderConfig, ProviderMessage, ProviderResponse, ProviderTool } from './types.ts';
 import type { ExecutorConfig } from '../profile/profile.ts';
 
@@ -166,9 +166,10 @@ export class ClaudeCliProvider implements Provider {
     const lastUserIdx = priorTurns.map((m) => m.role).lastIndexOf('user');
     const history = priorTurns.slice(0, lastUserIdx === -1 ? undefined : lastUserIdx);
     const historyBlock = history.length
-      ? `## Conversation so far\n${history.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content ?? ''}`).join('\n\n')}\n\n## Current message\n`
+      ? `## Conversation so far\n${history.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${messageText(m)}`).join('\n\n')}\n\n## Current message\n`
       : '';
-    const prompt = `${historyBlock}${userTurn?.content ?? ''}`;
+    // this provider is text only: a picture rides as its placeholder, never as bytes
+    const prompt = `${historyBlock}${userTurn ? messageText(userTurn) : ''}`;
 
     return new Promise<ProviderResponse>((resolve, reject) => {
       // v0.5.5: take the cold-start lane BEFORE spawning — concurrent CLI boots

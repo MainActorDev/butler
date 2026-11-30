@@ -9,13 +9,63 @@ import type { EventSink } from '../orchestrate/event-sink.ts';
 import type { ExecutionAuthority, ExecutionAttempt } from '../orchestrate/execution-authority.ts';
 import type { TurnCommand } from '../orchestrate/turn-engine.ts';
 import type { TextBlockActivity } from '../provider/activity.ts';
-import type { Provider, ProviderMessage, ProviderResponse, ProviderTool } from '../provider/index.ts';
+import type { ImagePart, Provider, ProviderMessage, ProviderResponse, ProviderTool } from '../provider/index.ts';
 import type { Policy, ToolRegistry } from '../tools.ts';
 import type { TurnEvent } from '../loop.ts';
 import { toolFromRegistry } from './loop-adapter.ts';
 import { notesBlockFor } from '../profile/profile.ts';
 import { cosine } from '../embeddings/index.ts';
 import type { EmbeddingProvider } from '../embeddings/index.ts';
+
+/** A picture riding a user message: base64 bytes + mime type (+ the file name, for placeholders and the UI). */
+export interface ImageInput { data: string; mimeType: string; name?: string }
+
+/** Validate pictures against the host policy; returns the first refusal, or null when all pass. */
+export function validateImages(images: ImageInput[], policy: { maxPerMessage?: number; maxBytes?: number; mimeTypes?: string[] }): string | null {
+  if (!Array.isArray(images)) return 'images must be an array';
+  const maxPerMessage = policy.maxPerMessage ?? 4;
+  const maxBytes = policy.maxBytes ?? 5 * 1024 * 1024;
+  const mimeTypes = policy.mimeTypes ?? ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  if (images.length > maxPerMessage) return `at most ${maxPerMessage} pictures per message`;
+  for (const [i, img] of images.entries()) {
+    if (!img || typeof img !== 'object' || typeof img.data !== 'string' || typeof img.mimeType !== 'string') return `image ${i + 1} is malformed`;
+    if (!mimeTypes.includes(img.mimeType)) return `image ${i + 1}: unsupported type ${img.mimeType}`;
+    if (img.data.length === 0) return `image ${i + 1} is empty`;
+    // base64 → bytes: 4 chars per 3 bytes; a rough bound is enough before decode
+    if (Math.floor(img.data.length * 3 / 4) > maxBytes) return `image ${i + 1} exceeds ${maxBytes} bytes`;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(img.data)) return `image ${i + 1} is not base64`;
+  }
+  return null;
+}
+
+/** The pictures stored on a row (parts_json), or [] for a text-only row. A corrupt value reads as none. */
+export function parseImageParts(json: string | null | undefined): ImagePart[] {
+  if (!json) return [];
+  try {
+    const v = JSON.parse(json) as unknown;
+    if (!Array.isArray(v)) return [];
+    return v.filter((p): p is ImagePart =>
+      !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'image'
+      && typeof (p as { data?: unknown }).data === 'string' && typeof (p as { mimeType?: unknown }).mimeType === 'string')
+      .map((p) => ({ type: 'image', data: p.data, mimeType: p.mimeType, ...(typeof p.name === 'string' ? { name: p.name } : {}) }));
+  } catch { return []; }
+}
+
+/** A stored row back to a history message: its text, plus its pictures when it has any. */
+export function rowContent(m: { content: string | null; parts_json?: string | null }): { content: string; parts?: ImagePart[] } {
+  const parts = parseImageParts(m.parts_json);
+  return { content: m.content ?? '', ...(parts.length ? { parts } : {}) };
+}
+
+/** What the GET endpoints say about a stored message: never the bytes — a summary the UI can offer to fetch. */
+export function publicMessage<T extends { id: string; parts_json?: string | null }>(m: T): Omit<T, 'parts_json'> & { images?: Array<{ mimeType: string; bytes: number; name?: string }> } {
+  const parts = parseImageParts(m.parts_json);
+  const { parts_json: _omit, ...rest } = m;
+  void _omit;
+  return parts.length
+    ? { ...rest, images: parts.map((p) => ({ mimeType: p.mimeType, bytes: Buffer.byteLength(p.data, 'base64'), ...(p.name !== undefined ? { name: p.name } : {}) })) }
+    : rest;
+}
 
 export interface ConversationDeps {
   /** R3-S5: durable engine — when set, turns ride the event log (single-writer rule) */
@@ -63,6 +113,10 @@ export interface ConversationDeps {
    *  under an execution authority the tail is registered as a tracked worker
    *  so normal shutdown drains it before releasing ownership. */
   afterTurn?: (sessionId: string, outcome: { ok: boolean; turnId: string; answer: string }) => void | Promise<void>;
+  /** image policy: pictures a user message may carry (base64 + mime type). Absent = pictures are refused. */
+  images?: { maxPerMessage?: number; maxBytes?: number; mimeTypes?: string[] };
+  /** newest pictures kept in one provider call across history + this turn (default 6); older become placeholders */
+  maxImagesPerTurn?: number;
   /** chat-reliability F1/F2: durable execution authority. When set, message
    *  admission is cross-process atomic (control-DB election + one-transaction
    *  durable admission), Stop targets the owned attempt, and the session read
@@ -152,7 +206,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       // ONLY thing reported as liveTurn; uncertainty is explicit, never idle.
       const ex = deps.execution.readSession(id);
       const liveTurn = ex.state === 'preparing' || ex.state === 'running' || ex.state === 'stopping' ? { turnId: ex.turnId, startedAt: ex.startedAt } : null;
-      return { session: row, messages: await storage.sessionMessages(id), execution: ex, ...(liveTurn ? { liveTurn } : {}) };
+      return { session: row, messages: (await storage.sessionMessages(id)).map(publicMessage), execution: ex, ...(liveTurn ? { liveTurn } : {}) };
     }
     let liveTurn: { turnId: string; startedAt: number } | null = null;
     if (deps.sink) {
@@ -174,7 +228,22 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
         }
       } catch { /* state read is best-effort */ }
     }
-    return { session: row, messages: await storage.sessionMessages(id), ...(liveTurn ? { liveTurn } : {}) };
+    return { session: row, messages: (await storage.sessionMessages(id)).map(publicMessage), ...(liveTurn ? { liveTurn } : {}) };
+  });
+
+  // One picture of a stored user message, as bytes (the session read only ever summarizes pictures).
+  // The session id in the path pins the lookup: a message id from another session reads as not found.
+  app.get('/api/agent/sessions/:id/messages/:messageId/images/:n', async (req, reply) => {
+    const { id, messageId, n } = req.params as { id: string; messageId: string; n: string };
+    const session = await storage.getSession(id);
+    if (!session) return reply.code(404).send({ error: 'session not found' });
+    const idx = Number(n);
+    if (!Number.isInteger(idx) || idx < 0) return reply.code(400).send({ error: 'image index must be a non-negative integer' });
+    const row = (await storage.sessionMessages(id)).find((m) => m.id === messageId);
+    if (!row) return reply.code(404).send({ error: 'message not found' });
+    const part = parseImageParts(row.parts_json)[idx];
+    if (!part) return reply.code(404).send({ error: 'image not found' });
+    return reply.code(200).header('content-type', part.mimeType).header('cache-control', 'private, max-age=31536000, immutable').send(Buffer.from(part.data, 'base64'));
   });
 
   /** One admitted (or legacy-reserved) turn, from preparation to settlement.
@@ -185,6 +254,8 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
     id: string;
     b: { content?: string; commands?: string[]; model?: string };
     content: string;
+    /** pictures riding this user turn (already validated); empty for a text-only turn */
+    images?: ImageInput[];
     session: NonNullable<Awaited<ReturnType<Storage['getSession']>>>;
     ownedAttempt: ExecutionAttempt | null;
     ac: AbortController;
@@ -198,6 +269,9 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
 
   const runAdmittedTurn = async (run: AdmittedRun): Promise<RunResult> => {
     const { id, b, content, session, ownedAttempt, ac, durableTurnId, detached } = run;
+    // pictures ride the loop's user message (parts) and the stored row's parts_json; text-only turns are unchanged
+    const images = run.images ?? [];
+    const imageParts: ImagePart[] = images.map((img) => ({ type: 'image', data: img.data, mimeType: img.mimeType, ...(img.name !== undefined ? { name: img.name } : {}) }));
     const exec = deps.execution ?? null;
     // durable-write seam: authority path fences every command by the owned
     // attempt; local path writes through the sink directly.
@@ -253,7 +327,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
     // the execution section can read them (block scoping).
     let resumeNote = '';
     let seeded: ProviderMessage[] = [];
-    let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    let history: Array<{ role: 'user' | 'assistant'; content: string; parts?: ImagePart[] }> = [];
     try {
     // R3-S5 single-writer rule: user message rides the durable log when a sink
     // is wired; the projection writes butler_messages. Legacy path (no sink)
@@ -274,13 +348,13 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       }
       deps.sink.handle(id, { kind: 'turn.request', sessionId: id, turnId: durableTurnId, prompt: content, refIds: [], at: Date.now() }, `chat:${id}:${durableTurnId}`);
     } else {
-      await storage.appendMessage({ session_id: id, role: 'user', content, tool_calls_json: null, tool_results_json: null, tokens_in: 0, tokens_out: 0 });
+      await storage.appendMessage({ session_id: id, role: 'user', content, parts_json: imageParts.length ? JSON.stringify(imageParts) : null, tool_calls_json: null, tool_results_json: null, tokens_in: 0, tokens_out: 0 });
     }
 
-    // resume context from rows alone (condition 4)
+    // resume context from rows alone (condition 4); a row with pictures comes back as text + image parts
     history = (await storage.sessionMessages(id))
       .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content))
-      .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content ?? '' }));
+      .map((m) => ({ role: m.role as 'user' | 'assistant', ...rowContent(m) }));
 
     // no-hassle resume (2026-10-21 plan): if the previous turn died on the
     // budget guard, its transcript (tool results included) was stashed —
@@ -423,6 +497,8 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       let saved: Promise<void> = Promise.resolve();
       const loopDeps: Parameters<typeof runLoop>[2] = {
         sessionKey: id, // R2-F4: per-Lionidas-session claude --resume isolation
+        ...(imageParts.length ? { images: imageParts } : {}),
+        ...(deps.maxImagesPerTurn !== undefined ? { maxImagesPerTurn: deps.maxImagesPerTurn } : {}),
         // prior turns only — the current message rides as userMessage; a
         // stashed partial (if any) rides FIRST: it is the most recent context
         history: [...seeded, ...(history.length > 1 ? history.slice(-40, -1) : [])],
@@ -678,14 +754,24 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
 
   app.post('/api/agent/sessions/:id/messages', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const b = (req.body ?? {}) as { content?: string; commands?: string[]; model?: string; clientRequestId?: string; detach?: boolean; mode?: 'steer' | 'queue' };
-    if (!b.content?.trim()) return reply.code(400).send({ error: 'content required' });
+    const b = (req.body ?? {}) as { content?: string; images?: ImageInput[]; commands?: string[]; model?: string; clientRequestId?: string; detach?: boolean; mode?: 'steer' | 'queue' };
+    if (!b.content?.trim() && !(Array.isArray(b.images) && b.images.length)) return reply.code(400).send({ error: 'content required' });
     if (b.mode !== undefined && b.mode !== 'steer' && b.mode !== 'queue') return reply.code(400).send({ error: "mode must be 'steer' or 'queue'" });
     const detach = b.detach === true;
     if (detach && !deps.execution) return reply.code(400).send({ error: 'detached send requires an execution authority', code: 'DETACH_UNSUPPORTED' });
     const session = await storage.getSession(id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
-    const content = b.content; // narrowed string (validated above) — safe in closures
+    // pictures: text-only paths refuse them honestly (steer/queue carry text; the authority's durable log
+    // and the queue carry text). The policy (count, size, mime types) is the host's.
+    const images = b.images ?? [];
+    if (images.length) {
+      if (b.mode === 'steer' || b.mode === 'queue') return reply.code(400).send({ error: 'pictures ride a new turn, not a steer or a queued message', code: 'IMAGES_NOT_SUPPORTED' });
+      if (deps.execution || deps.sink) return reply.code(400).send({ error: 'pictures are not supported under an execution authority', code: 'IMAGES_NOT_SUPPORTED' });
+      if (!deps.images) return reply.code(400).send({ error: 'pictures are not enabled on this host', code: 'IMAGES_NOT_SUPPORTED' });
+      const bad = validateImages(images, deps.images);
+      if (bad) return reply.code(400).send({ error: bad, code: 'IMAGE_REJECTED' });
+    }
+    const content = b.content ?? ''; // narrowed string (validated above) — safe in closures
     const exec = deps.execution ?? null;
     const principalId = session.user_id ?? 'anonymous';
     const queuedBody = { ...(b.commands?.length ? { commands: b.commands } : {}), ...(b.model !== undefined ? { model: b.model } : {}) };
@@ -745,7 +831,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
         launchDetached({ id, b, content, session, ownedAttempt: attempt, ac: attempt.controller, durableTurnId: attempt.turnId });
         return reply.code(202).send({ startedTurnId: attempt.turnId });
       }
-      const r = await runAdmittedTurn({ id, b, content, session, ownedAttempt: attempt, ac: attempt.controller, durableTurnId: attempt.turnId, detached: false, reply });
+      const r = await runAdmittedTurn({ id, b, content, images, session, ownedAttempt: attempt, ac: attempt.controller, durableTurnId: attempt.turnId, detached: false, reply });
       // U3: a held turn also hands off to the queue — after the envelope is built
       setImmediate(() => { void drainSession(id); });
       return reply.code(r.code).send(r.payload);
@@ -753,7 +839,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
     if (activeTurns.has(id)) return reply.code(409).send({ error: 'turn already in flight on this session' });
     const ac = new AbortController();
     activeTurns.set(id, ac);
-    const r = await runAdmittedTurn({ id, b, content, session, ownedAttempt: null, ac, durableTurnId: `t_${crypto.randomUUID().slice(0, 12)}`, detached: false, reply });
+    const r = await runAdmittedTurn({ id, b, content, images, session, ownedAttempt: null, ac, durableTurnId: `t_${crypto.randomUUID().slice(0, 12)}`, detached: false, reply });
     return reply.code(r.code).send(r.payload);
   });
 }

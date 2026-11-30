@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS butler_messages(
 CREATE INDEX IF NOT EXISTS butler_messages_session ON butler_messages(session_id, created_at);
 -- Insert order (the sqlite driver's rowid): breaks created_at ties between messages appended in the same ms.
 ALTER TABLE butler_messages ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY;
+-- Pictures of a user turn (JSON ImagePart[]; null for text-only rows). The content column keeps the text.
+ALTER TABLE butler_messages ADD COLUMN IF NOT EXISTS parts_json TEXT;
 
 CREATE TABLE IF NOT EXISTS butler_notes(
   id TEXT PRIMARY KEY,
@@ -193,8 +195,8 @@ export class PostgresStorage implements Storage {
     // created_at ties when messages land in the same ms; the seq identity column keeps INSERT order
     // (sessionMessages orders by created_at, seq).
     await this.pool.query(
-      'INSERT INTO butler_messages(id, session_id, role, content, tool_calls_json, tool_results_json, tokens_in, tokens_out, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-      [id, m.session_id, m.role, m.content, m.tool_calls_json, m.tool_results_json, m.tokens_in, m.tokens_out, created],
+      'INSERT INTO butler_messages(id, session_id, role, content, tool_calls_json, tool_results_json, tokens_in, tokens_out, created_at, parts_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+      [id, m.session_id, m.role, m.content, m.tool_calls_json, m.tool_results_json, m.tokens_in, m.tokens_out, created, m.parts_json ?? null],
     );
     return { ...m, id, created_at: created };
   }
@@ -217,6 +219,7 @@ export class PostgresStorage implements Storage {
     return r.rows.map((x) => ({
       id: String(x['id']), session_id: String(x['session_id']), role: String(x['role']) as MessageRow['role'],
       content: x['content'] === null ? null : String(x['content']),
+      parts_json: x['parts_json'] === null || x['parts_json'] === undefined ? null : String(x['parts_json']),
       tool_calls_json: x['tool_calls_json'] === null ? null : String(x['tool_calls_json']),
       tool_results_json: x['tool_results_json'] === null ? null : String(x['tool_results_json']),
       tokens_in: Number(x['tokens_in']), tokens_out: Number(x['tokens_out']), created_at: Number(x['created_at']),

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS butler_messages(
   session_id TEXT NOT NULL REFERENCES butler_sessions(id),
   role TEXT NOT NULL CHECK(role IN ('system','user','assistant','tool')),
   content TEXT,
+  parts_json TEXT,
   tool_calls_json TEXT,
   tool_results_json TEXT,
   tokens_in INTEGER NOT NULL DEFAULT 0,
@@ -135,6 +136,8 @@ export class SqliteStorage implements Storage {
     // superseded_reason; SQLite has no ADD COLUMN IF NOT EXISTS — a duplicate
     // column error means the column is already present, which is success.
     try { this.db.exec('ALTER TABLE butler_notes ADD COLUMN superseded_reason TEXT'); } catch { /* already there */ }
+    // image parts of a user turn (chat-images): a pre-existing DB lacks parts_json; same guarded add.
+    try { this.db.exec('ALTER TABLE butler_messages ADD COLUMN parts_json TEXT'); } catch { /* already there */ }
   }
 
   close(): void { this.db.close(); }
@@ -173,8 +176,8 @@ export class SqliteStorage implements Storage {
   async appendMessage(m: Omit<MessageRow, 'id' | 'created_at'>): Promise<MessageRow> {
     const id = `msg_${randomUUID().slice(0, 12)}`;
     const created = Date.now();
-    this.db.prepare('INSERT INTO butler_messages(id, session_id, role, content, tool_calls_json, tool_results_json, tokens_in, tokens_out, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(id, m.session_id, m.role, m.content, m.tool_calls_json, m.tool_results_json, m.tokens_in, m.tokens_out, created);
+    this.db.prepare('INSERT INTO butler_messages(id, session_id, role, content, parts_json, tool_calls_json, tool_results_json, tokens_in, tokens_out, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(id, m.session_id, m.role, m.content, m.parts_json ?? null, m.tool_calls_json, m.tool_results_json, m.tokens_in, m.tokens_out, created);
     return { ...m, id, created_at: created };
   }
 
