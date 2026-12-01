@@ -64,7 +64,12 @@ export class OpenAICompatProvider implements Provider {
             ...(opts.onDelta ? { stream: true, stream_options: { include_usage: true } } : {}),
             messages: messages.map((m) => ({
               role: m.role,
-              ...(m.content !== undefined ? { content: m.content } : {}),
+              // pictures ride as OpenAI content parts: the text (if any) then one image_url data URL per picture
+              ...(m.content !== undefined || m.parts?.length
+                ? { content: m.parts?.length
+                    ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map((p) => ({ type: 'image_url', image_url: { url: `data:${p.mimeType};base64,${p.data}` } }))]
+                    : m.content }
+                : {}),
               ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
               ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
               ...(m.name ? { name: m.name } : {}),

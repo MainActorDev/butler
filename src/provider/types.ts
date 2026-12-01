@@ -6,16 +6,57 @@ export class ProviderError extends Error {
   }
 }
 
+/** A picture riding a USER message: base64 bytes + mime type (+ the file name, for placeholders and the UI).
+ *  A model never answers with one; the message's text always stays in `content`. */
+export interface ImagePart { type: 'image'; data: string; mimeType: string; name?: string }
+
 /** One chat message in the provider-neutral shape (OpenAI-compatible roles). */
 export interface ProviderMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  /** pictures of a user message (user turns only) */
+  parts?: ImagePart[];
   /** assistant tool_calls (as returned by the model) */
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
   /** tool role: which call this answers */
   tool_call_id?: string;
   /** tool role: optional name for logging */
   name?: string;
+}
+
+/** The text of a message with a placeholder per picture — what a text-only provider or log should see. */
+export function messageText(m: Pick<ProviderMessage, 'content' | 'parts'>): string {
+  const text = m.content ?? '';
+  if (!m.parts?.length) return text;
+  return [text, ...m.parts.map((p) => `[image${p.name ? `: ${p.name}` : ''}]`)].filter((s) => s !== '').join('\n');
+}
+
+/** True when any message carries a picture. */
+export function hasImages(messages: ProviderMessage[]): boolean {
+  return messages.some((m) => (m.parts?.length ?? 0) > 0);
+}
+
+/** Keep only the newest `max` pictures across the messages; an older one becomes a placeholder in the text. */
+export function capImages(messages: ProviderMessage[], max: number): ProviderMessage[] {
+  let kept = 0;
+  const out = [...messages];
+  // newest message first, so the current turn's own pictures are never the ones evicted
+  for (let i = out.length - 1; i >= 0; i--) {
+    const m = out[i]!;
+    if (!m.parts?.length) continue;
+    const keep: ImagePart[] = [];
+    const dropped: ImagePart[] = [];
+    for (let j = m.parts.length - 1; j >= 0; j--) {
+      const p = m.parts[j]!;
+      if (kept < max) { kept++; keep.unshift(p); } else dropped.unshift(p);
+    }
+    if (!dropped.length) continue;
+    const note = dropped.map((p) => `[image omitted: ${p.name ?? 'picture'}]`).join('\n');
+    const { parts: _droppedParts, ...rest } = m; // rebuilt below: only the kept pictures survive
+    void _droppedParts;
+    out[i] = { ...rest, content: [m.content ?? '', note].filter((s) => s !== '').join('\n'), ...(keep.length ? { parts: keep } : {}) };
+  }
+  return out;
 }
 
 /** A tool definition as handed to the provider. */

@@ -14,7 +14,7 @@
 
 import { readFileSync } from 'node:fs';
 import type { Provider, ProviderMessage, ProviderResponse, ProviderTool } from './types.ts';
-import { ProviderError, DEFAULT_RETRY, backoffDelay, isRetryableStatus, type RetryPolicy } from './types.ts';
+import { ProviderError, DEFAULT_RETRY, backoffDelay, isRetryableStatus, hasImages, type ImagePart, type RetryPolicy } from './types.ts';
 import { OpenAICompatProvider } from './openai-compat.ts';
 import { claudeCliProvider } from './claude-cli.ts';
 import { MockProvider } from './mock.ts';
@@ -37,6 +37,9 @@ export interface ModelDef {
   maxOutputTokens?: number;
   /** per-call time cap in ms (positive integer); absent = the provider default (http 120 s, claude-cli 600 s) */
   timeoutMs?: number;
+  /** True when the model reads image parts. A turn that carries pictures runs only on members with this flag;
+   *  absent = text only (the default, so existing registries are unchanged). */
+  image?: boolean;
   claude?: { binPath?: string; mcpConfigPath?: string };
 }
 
@@ -66,6 +69,7 @@ export interface ModelDefV1 {
   enabled: boolean;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  image?: boolean;
   claude?: { binPath?: string; mcpConfigPath?: string };
 }
 
@@ -281,7 +285,12 @@ export class ModelRouter implements Provider {
   route(forModel?: string): (messages: ProviderMessage[], tools: ProviderTool[], opts: { remainingMs: number; signal?: AbortSignal | undefined; onDelta?: ((delta: string) => void) | undefined; onTool?: ((e: { phase: 'call' | 'result'; name: string; arg?: string; result?: string; isError?: boolean }) => void) | undefined; sessionKey?: string | undefined }) => Promise<ProviderResponse> {
     const chain = this.chain(forModel); // resolve ONCE — in-flight turns keep this chain
     const comboId = this.registry.combos.some((c) => c.id === (forModel ?? this.registry.defaultCombo)) ? (forModel ?? this.registry.defaultCombo) : undefined;
-    return (messages, tools, opts) => this.runChain(chain, comboId, messages, tools, opts);
+    return (messages, tools, opts) => {
+      // image routing: a call that carries pictures tries only the members that read images; when no
+      // member does, the chain is unchanged (the consumer's policy decides what a blind model gets).
+      const capable = hasImages(messages) ? chain.filter((d) => d.image) : chain;
+      return this.runChain(capable.length > 0 ? capable : chain, comboId, messages, tools, opts);
+    };
   }
 
   async complete(messages: ProviderMessage[], tools: ProviderTool[], opts: { remainingMs: number; signal?: AbortSignal | undefined; onDelta?: ((delta: string) => void) | undefined; onTool?: ((e: { phase: 'call' | 'result'; name: string; arg?: string; result?: string; isError?: boolean }) => void) | undefined; sessionKey?: string | undefined }): Promise<ProviderResponse> {
@@ -499,6 +508,14 @@ export class AnthropicProvider implements Provider {
     }
     if (m.role === 'tool') {
       return { role: 'user', content: [{ type: 'tool_result', tool_use_id: m.tool_call_id ?? '', content: m.content ?? '' }] };
+    }
+    if (m.parts?.length) {
+      // pictures → Anthropic blocks: the text (if any) then one base64 image block per picture
+      const blocks = [
+        ...(m.content ? [{ type: 'text', text: m.content }] : []),
+        ...m.parts.map((p: ImagePart) => ({ type: 'image', source: { type: 'base64', media_type: p.mimeType, data: p.data } })),
+      ];
+      return { role: m.role, content: blocks };
     }
     return { role: m.role, content: m.content ?? '' };
   }

@@ -3,8 +3,8 @@
  *  never a crash; invalid tool calls get ONE structured repair prompt; budgets
  *  (hops, tokens, wall clock) abort cleanly with partial transcript persisted
  *  via the persistence hook. */
-import type { Provider, ProviderMessage, ProviderTool } from './provider/index.ts';
-import { ProviderError } from './provider/index.ts';
+import type { ImagePart, Provider, ProviderMessage, ProviderTool } from './provider/index.ts';
+import { ProviderError, capImages } from './provider/index.ts';
 import type { TextBlockActivity } from './provider/activity.ts';
 import { createBlockTracker } from './provider/activity.ts';
 
@@ -81,6 +81,11 @@ export interface LoopDeps {
   onMessage?: (msg: ProviderMessage, meta: { hop: number; tokensIn: number; tokensOut: number }) => void;
   /** prior turns for multi-turn memory (user + textful assistant messages) */
   history?: ProviderMessage[];
+  /** pictures riding THIS user turn (userMessage keeps the text); stored rows carry theirs in history.parts */
+  images?: ImagePart[];
+  /** newest pictures kept in one provider call across history + this turn; older ones become placeholders
+   *  (default 6 — a picture-heavy session must not evict the current turn's own pictures). */
+  maxImagesPerTurn?: number;
   /** event stream for transports (WS emission in Stage 4) */
   onEvent?: (e: TurnEvent) => void;
   /** live token stream — called per provider delta (streaming UI) */
@@ -120,7 +125,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
   const messages: ProviderMessage[] = [
     { role: 'system', content: systemPrompt },
     ...(deps.history ?? []),
-    { role: 'user', content: userMessage },
+    { role: 'user', content: userMessage, ...(deps.images?.length ? { parts: deps.images } : {}) },
   ];
   const tokens = { in: 0, out: 0 };
   let repairs = 0;
@@ -156,7 +161,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
     try {
       // streaming: the EVENT always flows (WS UIs); the direct callback stays
       // opt-in for hosts that want it without the event bus
-      res = await deps.provider.complete(messages, toolDefs(deps.tools), { remainingMs, signal: wallSignal, ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}), onDelta: (d: string) => { streamedText += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); }, onTool: (e: { phase: 'call' | 'result'; name: string; invocationId?: string; arg?: string; result?: string; isError?: boolean }) => {
+      res = await deps.provider.complete(deps.maxImagesPerTurn === undefined ? messages : capImages(messages, deps.maxImagesPerTurn), toolDefs(deps.tools), { remainingMs, signal: wallSignal, ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}), onDelta: (d: string) => { streamedText += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); }, onTool: (e: { phase: 'call' | 'result'; name: string; invocationId?: string; arg?: string; result?: string; isError?: boolean }) => {
           let out = e;
           if (e.invocationId === undefined) {
             const pending = harnessPending.get(e.name) ?? [];

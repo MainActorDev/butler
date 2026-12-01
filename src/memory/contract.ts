@@ -20,6 +20,8 @@ export interface MessageRow {
   session_id: string;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  /** JSON ImagePart[] of the pictures of a user turn (base64 bytes); null when the row has none. */
+  parts_json?: string | null;
   tool_calls_json: string | null;
   tool_results_json: string | null;
   tokens_in: number;
