@@ -54,8 +54,18 @@ export interface LoopTool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  /** the handler: may throw — the error becomes the observation */
-  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined }): Promise<string>;
+  /** the handler: may throw — the error becomes the observation. `deadlineAt` (epoch ms): when the tool should have
+   *  returned — the wall, or the wall minus the final-answer reserve when the caller keeps one. */
+  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined; deadlineAt?: number }): Promise<string>;
+}
+
+/** Opt-in: when the work time runs out, one last model call (no tools) writes the turn's answer instead of the loop
+ *  failing on the wall. Model calls and tools stop `reserveMs` before the wall; the answer call gets what is left. */
+export interface FinalAnswer {
+  /** ms kept at the end of the wall for the answer call */
+  reserveMs: number;
+  /** the instruction sent with that call; it rides the call only (never through onMessage) */
+  prompt: string;
 }
 
 export interface TurnEvent {
@@ -71,6 +81,8 @@ export interface LoopResult {
   hops: number;
   tokens: { in: number; out: number };
   wallMs: number;
+  /** set when the answer came from the final-answer call (the work time ran out); absent on an ordinary answer */
+  stopReason?: 'budget-wall-answered';
 }
 
 export interface LoopDeps {
@@ -110,6 +122,8 @@ export interface LoopDeps {
    *  (it records the delivery before returning). A throw is ignored — the
    *  items stay pending for the next turn. */
   takeSteering?: () => Array<{ queueId: string; content: string }>;
+  /** opt-in final answer at the wall (see FinalAnswer); absent → the wall throws, as before */
+  finalAnswer?: FinalAnswer;
   signal?: AbortSignal;
 }
 
@@ -132,11 +146,54 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
   // chat-reliability F2: the block tracker runs only when a consumer asked
   // for block activity; block ids are hop-scoped and stable per run.
   const tracker = deps.onActivity ? createBlockTracker(deps.onActivity, (h) => `blk_h${h}`) : undefined;
+  // final answer: work (model calls and tools) ends `reserve` before the wall; the answer call gets the rest
+  const wallAt = started + budget.wallMs;
+  const reserve = deps.finalAnswer ? Math.max(0, Math.min(deps.finalAnswer.reserveMs, budget.wallMs)) : 0;
+  const workAt = wallAt - reserve;
+  const wallError = () => new LoopError(`wall budget exhausted after ${Date.now() - started}ms`, 'BUDGET_EXCEEDED', messages, 'budget-wall');
+
+  /** The final-answer call: the prompt rides as a user message, no tools; its text is the turn's answer. Any failure
+   *  (no time left, provider error, empty text) is today's wall error, so the caller's budget handling still applies. */
+  const answerAtWall = async (hop: number): Promise<LoopResult> => {
+    const left = wallAt - Date.now();
+    if (left <= 0) throw wallError();
+    messages.push({ role: 'user', content: deps.finalAnswer!.prompt });
+    deps.onEvent?.({ type: 'turn.start', hop, detail: { finalAnswer: true } });
+    const deadline = AbortSignal.timeout(left);
+    const signal = AbortSignal.any(deps.signal ? [deadline, deps.signal] : [deadline]);
+    let streamed = '';
+    let res;
+    try {
+      res = await deps.provider.complete(messages, [], {
+        remainingMs: left,
+        signal,
+        ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}),
+        onDelta: (d: string) => { streamed += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); },
+      });
+    } catch {
+      if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
+      throw wallError();
+    }
+    if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
+    const answer = res.message.content ?? '';
+    if (!answer.trim()) throw wallError();
+    if (tracker) tracker.onMessageComplete(hop, streamed !== '' ? streamed : answer);
+    if (res.usage) { tokens.in += res.usage.promptTokens; tokens.out += res.usage.completionTokens; }
+    // a model that still asks for a tool gets no call: its text is the answer
+    const msg: ProviderMessage = { role: 'assistant', content: answer };
+    messages.push(msg);
+    deps.onMessage?.(msg, { hop, tokensIn: res.usage?.promptTokens ?? 0, tokensOut: res.usage?.completionTokens ?? 0 });
+    deps.onEvent?.({ type: 'provider.response', hop, detail: { finishReason: res.finishReason, tokens: res.usage } });
+    deps.onEvent?.({ type: 'turn.end', hop, detail: { answer: answer.slice(0, 200), stopReason: 'budget-wall-answered' } });
+    return { answer, messages, hops: hop, tokens, wallMs: Date.now() - started, stopReason: 'budget-wall-answered' };
+  };
 
   for (let hop = 1; hop <= budget.maxHops; hop++) {
     if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
-    const remainingMs = budget.wallMs - (Date.now() - started);
-    if (remainingMs <= 0) throw new LoopError(`wall budget exhausted after ${Date.now() - started}ms`, 'BUDGET_EXCEEDED', messages, 'budget-wall');
+    if (deps.finalAnswer && Date.now() >= workAt) return answerAtWall(hop);
+    // with a final answer, a model call may use the work time only
+    const remainingMs = (deps.finalAnswer ? workAt : wallAt) - Date.now();
+    if (remainingMs <= 0) throw wallError();
 
     deps.onEvent?.({ type: 'turn.start', hop });
     // the LOOP owns the wall: even a provider that ignores remainingMs gets
@@ -186,7 +243,11 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
       // unattributed timeouts, then unknown. A permanent provider rejection
       // (auth, bad request) is NEVER relabeled as exhausted runway.
       if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
-      if (wallDeadline.aborted) throw new LoopError(`wall budget exhausted after ${Date.now() - started}ms`, 'BUDGET_EXCEEDED', messages, 'budget-wall');
+      // the work time ran out mid-call: the answer call takes over (with a final answer), else the wall error
+      if (wallDeadline.aborted) {
+        if (deps.finalAnswer) return answerAtWall(hop + 1);
+        throw wallError();
+      }
       if (err instanceof ProviderError) throw new LoopError(`${err.code}: ${err.message}`, err.code, messages, 'provider', err.status);
       if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         throw new LoopError(`PROVIDER_TIMEOUT: ${err.message}`, 'PROVIDER_TIMEOUT', messages, 'provider');
@@ -279,7 +340,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
       let obs: string;
       let toolFailed = false;
       try {
-        obs = await tool.execute(args, { signal: deps.signal ?? undefined });
+        obs = await tool.execute(args, { signal: deps.signal ?? undefined, deadlineAt: workAt });
       } catch (err) {
         // handler throws become observations (ReAct) — the loop continues
         obs = `error: ${err instanceof Error ? err.message : String(err)}`;

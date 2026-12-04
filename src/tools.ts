@@ -15,6 +15,9 @@ export interface ToolContext {
   signal: AbortSignal | undefined;
   /** which session invoked (persistence/provenance in Stage 4 wiring) */
   sessionId: string;
+  /** epoch ms the tool should have returned by (the loop's wall, minus the final-answer reserve when one is kept);
+   *  absent when the caller runs the tool outside a loop */
+  deadlineAt?: number;
 }
 
 export interface ToolDef {

@@ -5,7 +5,7 @@ export const BUTLER_VERSION = '0.3.0';
 // Stage 1 — provider + loop
 export * from './provider/index.ts';
 export { runLoop, LoopError, DEFAULT_BUDGET } from './loop.ts';
-export type { LoopBudget, LoopTool, LoopDeps, LoopResult, TurnEvent } from './loop.ts';
+export type { LoopBudget, LoopTool, LoopDeps, LoopResult, TurnEvent, FinalAnswer } from './loop.ts';
 
 // Stage 2 — tools + policy + memory
 export { ToolRegistry, PolicyRefusal, READ_ONLY, DRAFT, ACT, permits } from './tools.ts';

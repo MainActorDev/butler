@@ -10,7 +10,7 @@ export function toolFromRegistry(name: string, registry: ToolRegistry, policy: P
     name: def.name,
     description: def.description,
     parameters: def.parameters,
-    execute: (args, ctx) => registry.execute(name, args, { signal: ctx.signal, sessionId: ctxBase.sessionId } satisfies ToolContext, policy),
+    execute: (args, ctx) => registry.execute(name, args, { signal: ctx.signal, sessionId: ctxBase.sessionId, ...(ctx.deadlineAt !== undefined ? { deadlineAt: ctx.deadlineAt } : {}) } satisfies ToolContext, policy),
   };
 }
 

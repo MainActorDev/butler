@@ -4,7 +4,7 @@
  *  rows alone (condition 4). */
 import type { FastifyInstance } from 'fastify';
 import type { Storage } from '../memory/contract.ts';
-import { runLoop, LoopError } from '../loop.ts';
+import { runLoop, LoopError, type FinalAnswer } from '../loop.ts';
 import type { EventSink } from '../orchestrate/event-sink.ts';
 import type { ExecutionAuthority, ExecutionAttempt } from '../orchestrate/execution-authority.ts';
 import type { TurnCommand } from '../orchestrate/turn-engine.ts';
@@ -84,6 +84,8 @@ export interface ConversationDeps {
   /** R2-F3: note embedder — enables ranked note injection (falls back to recency) */
   embedder?: EmbeddingProvider;
   budget?: { maxHops?: number; maxTokens?: number; wallMs?: number };
+  /** opt-in: a turn whose work time runs out ends with one last tools-less answer (see FinalAnswer in the loop) */
+  finalAnswer?: FinalAnswer;
   /** #7: opt-in — abort the active turn when the requesting client disconnects
    *  mid-flight (tab close, network drop). Off by default: proxied long-poll
    *  deployments where socket close is routine must not trip it. */
@@ -139,6 +141,8 @@ export interface TurnOutcome {
   sessionId: string;
   ok: boolean;
   answer?: string;
+  /** 'budget-wall-answered': the work time ran out and the answer is the final-answer call's (deps.finalAnswer) */
+  stopReason?: 'budget-wall-answered';
   error?: string | undefined;
   code?: string | undefined;
   tokens: { in: number; out: number };
@@ -505,6 +509,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
         provider: turnProvider,
         tools: toolSet.map((t) => toolFromRegistry(t.name, registry, policy, { sessionId: id })),
         ...(deps.budget ? { budget: deps.budget } : {}),
+        ...(deps.finalAnswer ? { finalAnswer: deps.finalAnswer } : {}),
         signal: ac.signal,
         // rev10: live token stream → transport events (WS bridge streams UI)
         ...(deps.onDelta ? { onDelta: deps.onDelta(id) } : {}),
@@ -585,6 +590,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       }
       outcome.ok = true;
       outcome.answer = result.answer;
+      if (result.stopReason) outcome.stopReason = result.stopReason;
       outcome.tokens = result.tokens;
       outcome.hops = result.hops;
       if (exec && ownedAttempt) {
