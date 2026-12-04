@@ -1,6 +1,17 @@
-## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout)
+## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout; final answer at the wall)
 
 ### Added
+- **Final answer at the wall** (opt-in) — `LoopDeps.finalAnswer = { reserveMs, prompt }` (and
+  `ConversationDeps.finalAnswer`): model calls and tools stop `reserveMs` before the wall, then the loop makes
+  one last call with no tools and the host's prompt, and returns its text as the answer with
+  `LoopResult.stopReason = 'budget-wall-answered'` (the chat's `TurnOutcome.stopReason` too). The prompt rides
+  that call only; it is never passed to `onMessage`, so it is not stored as a user row. A model call still running
+  at the work deadline is cut and the answer call takes over. No time left, a provider error or an empty answer
+  ends in today's wall error (`budget-wall`), and the caller's Stop is still an abort. Without the option nothing
+  changes.
+- **Tools learn the deadline** — `ToolContext.deadlineAt` / the loop tool ctx's `deadlineAt` (epoch ms): when the
+  tool should have returned (the wall, or the wall minus the final-answer reserve), so a tool that waits on outside
+  work can stop in time. Registry tools get it through `toolFromRegistry`.
 - **Pictures in chat** — a user message may carry pictures beside its text. The
   POST body takes `images: [{ data: <base64>, mimeType, name? }]`; the host sets
   `ConversationDeps.images = { maxPerMessage?, maxBytes?, mimeTypes? }` (absent =
