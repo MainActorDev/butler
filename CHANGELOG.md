@@ -1,5 +1,13 @@
 ## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout; final answer at the wall)
 
+### Changed
+- **claude-cli MCP allowlist comes from the consumer** — `--allowedTools` no longer hard-codes `mcp__lionidas`.
+  The `mcp__<name>` prefixes come from a new `mcpServers` option, else from the server names declared in
+  `mcpConfigPath` (file path or inline JSON). A missing or malformed config grants no MCP tools. A config that
+  names its server `lionidas` behaves exactly as before.
+- **MIT licence** (`LICENSE`, `package.json` `license`). `BUTLER_VERSION` now matches the package (`0.8.0`, was
+  `0.3.0`); a test pins the two together. README drops the stale test counts.
+
 ### Added
 - **Final answer at the wall** (opt-in) — `LoopDeps.finalAnswer = { reserveMs, prompt }` (and
   `ConversationDeps.finalAnswer`): model calls and tools stop `reserveMs` before the wall, then the loop makes
