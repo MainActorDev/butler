@@ -2,6 +2,7 @@
   "name": "@mainactordev/butler",
   "version": "0.8.0",
   "private": true,
+  "license": "MIT",
   "description": "Butler — reusable agent runtime: provider, loop, tool registry, layered memory, source ingestion, conversation API + MCP transports (plan 20261001T035356Z)",
   "type": "module",
   "main": "src/index.ts",
