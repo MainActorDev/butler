@@ -13,7 +13,7 @@
  *  expiring one runs — cooldown never hard-fails a route on its own. */
 
 import { readFileSync } from 'node:fs';
-import type { Provider, ProviderMessage, ProviderResponse, ProviderTool } from './types.ts';
+import type { Pricing, Provider, ProviderMessage, ProviderResponse, ProviderTool, Usage } from './types.ts';
 import { ProviderError, DEFAULT_RETRY, backoffDelay, isRetryableStatus, hasImages, type ImagePart, type RetryPolicy } from './types.ts';
 import { OpenAICompatProvider } from './openai-compat.ts';
 import { claudeCliProvider } from './claude-cli.ts';
@@ -41,6 +41,8 @@ export interface ModelDef {
    *  absent = text only (the default, so existing registries are unchanged). */
   image?: boolean;
   claude?: { binPath?: string; mcpConfigPath?: string };
+  /** USD per million tokens; absent = calls to this model are recorded as unpriced (cost unknown, never 0) */
+  pricing?: Pricing;
 }
 
 export interface ModelCombo {
@@ -179,6 +181,7 @@ function validateV2(reg: Registry): Registry {
     if (!m.id || !m.model || typeof m.priority !== 'number') throw new ProviderError(`bad model def: ${JSON.stringify(m).slice(0, 80)}`, 'PROVIDER_BAD_REQUEST');
     if (!pids.has(m.provider)) throw new ProviderError(`model ${m.id} references unknown provider ${m.provider}`, 'PROVIDER_BAD_REQUEST');
     if (m.timeoutMs !== undefined && !(Number.isInteger(m.timeoutMs) && m.timeoutMs > 0)) throw new ProviderError(`model ${m.id}: timeoutMs must be a positive integer`, 'PROVIDER_BAD_REQUEST');
+    if (m.pricing !== undefined) validatePricing(m.id, m.pricing);
   }
   for (const c of reg.combos) {
     if (!c.id || !Array.isArray(c.members) || c.members.length === 0) throw new ProviderError(`bad combo: ${c.id}`, 'PROVIDER_BAD_REQUEST');
@@ -190,6 +193,13 @@ function validateV2(reg: Registry): Registry {
     throw new ProviderError(`defaultCombo ${reg.defaultCombo} not in combos`, 'PROVIDER_BAD_REQUEST');
   }
   return reg;
+}
+
+function validatePricing(id: string, p: Pricing): void {
+  const ok = (v: unknown, required: boolean): boolean => (v === undefined ? !required : typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (typeof p !== 'object' || p === null || !ok(p.inputPerMTok, true) || !ok(p.outputPerMTok, true) || !ok(p.cacheReadPerMTok, false) || !ok(p.cacheWritePerMTok, false)) {
+    throw new ProviderError(`model ${id}: pricing needs inputPerMTok and outputPerMTok (and optional cacheReadPerMTok / cacheWritePerMTok) as non-negative numbers`, 'PROVIDER_BAD_REQUEST');
+  }
 }
 
 /** Legacy single-model env → registry (unchanged behavior for existing hosts,
@@ -375,7 +385,9 @@ export class ModelRouter implements Provider {
             onDelta: opts.onDelta ? (d) => { emittedDelta = true; opts.onDelta!(d); } : undefined,
           });
           this.noteHealth(def.id, true);
-          return res;
+          // the answer says which member served it and that member's price (wave 0): the loop never needs the registry
+          const prov = this.registry.providers.find((p) => p.id === def.provider);
+          return { ...res, served: { ...res.served, model: def.model, modelId: def.id, provider: def.provider, ...(prov ? { kind: prov.kind } : {}), attempts: attempt, ...(def.pricing ? { pricing: def.pricing } : {}) } };
         } catch (err) {
           lastErr = err;
           const pe = err instanceof ProviderError ? err : null;
@@ -398,6 +410,8 @@ export class ModelRouter implements Provider {
 /** Anthropic Messages adapter: /v1/messages, SSE content_block_delta streaming
  *  (same event shape butler already parses for claude-cli stream_event), tool
  *  use normalized to ProviderMessage.tool_calls. */
+interface AnthropicUsage { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }
+
 export class AnthropicProvider implements Provider {
   readonly model: string;
   constructor(private readonly cfg: { baseUrl: string; apiKey: string; model: string; maxTokens?: number; timeoutMs?: number }, private readonly opts: { fetchImpl?: typeof fetch } = {}) {
@@ -438,7 +452,10 @@ export class AnthropicProvider implements Provider {
     let buf = '';
     let content = '';
     const toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = [];
-    let usage: { promptTokens: number; completionTokens: number } | null = null;
+    // Anthropic reports input, cache-read and cache-write tokens separately; Butler's promptTokens is their SUM
+    // (the same count claude-cli reports), with the cache parts kept beside it
+    const tok = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+    let sawUsage = false;
     let finishReason: string | null = null;
     let blockIndex = -1;
     let currentTool: { id: string; name: string; args: string } | null = null;
@@ -466,8 +483,8 @@ export class AnthropicProvider implements Provider {
             type?: string; index?: number;
             delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
             content_block?: { type: string; id?: string; name?: string; text?: string };
-            message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-            usage?: { input_tokens?: number; output_tokens?: number };
+            message?: { usage?: AnthropicUsage };
+            usage?: AnthropicUsage;
           };
           if (ev.type === 'content_block_start' && typeof ev.index === 'number') {
             flushTool();
@@ -483,8 +500,11 @@ export class AnthropicProvider implements Provider {
           if (ev.type === 'message_delta' && ev.delta?.stop_reason) finishReason = ev.delta.stop_reason;
           const u = ev.usage ?? ev.message?.usage;
           if (u) {
-            const prev: { promptTokens: number; completionTokens: number } = usage ?? { promptTokens: 0, completionTokens: 0 };
-            usage = { promptTokens: Math.max(prev.promptTokens, u.input_tokens ?? 0), completionTokens: Math.max(prev.completionTokens, u.output_tokens ?? 0) };
+            sawUsage = true;
+            tok.input = Math.max(tok.input, u.input_tokens ?? 0);
+            tok.cacheRead = Math.max(tok.cacheRead, u.cache_read_input_tokens ?? 0);
+            tok.cacheWrite = Math.max(tok.cacheWrite, u.cache_creation_input_tokens ?? 0);
+            tok.output = Math.max(tok.output, u.output_tokens ?? 0);
           }
         } catch { /* partial json — a later chunk completes it */ }
       }
@@ -492,10 +512,14 @@ export class AnthropicProvider implements Provider {
     flushTool();
     void blockIndex;
     if (!content && toolCalls.length === 0) throw new ProviderError('anthropic streamed no content', 'PROVIDER_UNAVAILABLE', res.status, false);
+    const usage: Usage | null = sawUsage
+      ? { promptTokens: tok.input + tok.cacheRead + tok.cacheWrite, completionTokens: tok.output, ...(tok.cacheRead ? { cacheReadTokens: tok.cacheRead } : {}), ...(tok.cacheWrite ? { cacheWriteTokens: tok.cacheWrite } : {}) }
+      : null;
     return {
       message: { role: 'assistant', content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
       finishReason,
       usage,
+      served: { model: this.cfg.model, kind: 'anthropic' },
     };
   }
 

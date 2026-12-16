@@ -65,11 +65,24 @@ export interface ProviderTool {
   function: { name: string; description?: string; parameters?: Record<string, unknown> };
 }
 
+/** Price of a model in USD per million tokens (wave 0). Cache prices default to the input price. */
+export interface Pricing { inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok?: number; cacheWritePerMTok?: number }
+
+/** Which model actually produced a response. Adapters set `model` + `kind`; the router adds the registry
+ *  member (`modelId`, `provider`), how many tries the member took, and that member's price. */
+export interface Served { model: string; kind?: string; modelId?: string; provider?: string; attempts?: number; pricing?: Pricing }
+
+/** Token usage of one model call. `cacheReadTokens` and `cacheWriteTokens` are PARTS of `promptTokens`
+ *  (input served from / written to the provider's prompt cache), never added on top. */
+export interface Usage { promptTokens: number; completionTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }
+
 /** A completed model turn. */
 export interface ProviderResponse {
   message: ProviderMessage;
   finishReason: string | null;
-  usage: { promptTokens: number; completionTokens: number } | null;
+  usage: Usage | null;
+  /** absent when the provider can't say (older custom providers) */
+  served?: Served;
 }
 
 export interface ProviderConfig {
