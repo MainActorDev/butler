@@ -7,7 +7,7 @@
 <p align="center"><strong>The reusable agent runtime. Your tools, your policy — his service.</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/tests-110%20passing-brightgreen" alt="tests" />
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
   <img src="https://img.shields.io/badge/node-24.12-blue" alt="node" />
   <img src="https://img.shields.io/badge/provider-OpenAI--compatible-blueviolet" alt="provider" />
   <img src="https://img.shields.io/badge/surfaces-conversation%20API%20%C2%B7%20MCP-teal" alt="surfaces" />
@@ -138,8 +138,7 @@ curl -X POST localhost:8790/api/agent/sessions/<id>/messages \
 - [x] Stage 4 — generic demo consumer (conversation API + WS + MCP)
 - [x] Stage 5 — eval harness + canary + consumer docs
 
-91 tests green (`pnpm check` = tsc + vitest + UI build, hermetic — mock
-provider, zero network in CI).
+`pnpm check` (tsc + vitest) is hermetic — mock provider, zero network in CI.
 
 **Roadmap complete** (except Lionidas integration, by decision): demo tour +
 Vue UI ✅ · MCP stdio bin ✅ · orchestration L2 (supervisor, budget roll-up,
@@ -195,3 +194,7 @@ Turns are durable: every user message becomes a command; a PURE orchestrator dec
 The ACP v1 wire (`createAcpAgent()`) exposes initialize/session lifecycle over JSON-RPC — in-process for Lionidas, stdio for third-party clients. `usage_update` streams both meters; compaction is visible, originals preserved.
 
 See `src/orchestrate/turn-engine.ts`, `src/orchestrate/event-sink.ts`, `src/orchestrate/effect-worker.ts`, `src/acp/`.
+
+## License
+
+MIT — see `LICENSE`.

@@ -1,6 +1,6 @@
 /** Butler — reusable agent runtime (plan 20261001T035356Z rev 3.1).
  *  v1 surface lands by stage; this barrel re-exports as modules arrive. */
-export const BUTLER_VERSION = '0.3.0';
+export const BUTLER_VERSION = '0.8.0';
 
 // Stage 1 — provider + loop
 export * from './provider/index.ts';

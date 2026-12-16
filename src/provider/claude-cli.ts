@@ -14,6 +14,7 @@
  *  the hard fallback after a grace period (a SIGTERM'd turn is LOST). */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { ProviderError, messageText } from './types.ts';
 import type { Provider, ProviderConfig, ProviderMessage, ProviderResponse, ProviderTool } from './types.ts';
 import type { ExecutorConfig } from '../profile/profile.ts';
@@ -64,37 +65,55 @@ function serializeColdStart(gapMs: number): () => void {
   return release;
 }
 
+/** The MCP servers whose tools the subprocess may call: an explicit
+ *  `mcpServers` list wins; otherwise the server names declared in the
+ *  `--mcp-config` value (a JSON string or a file path, as the CLI accepts).
+ *  An unreadable or malformed config grants no MCP tools (fails closed). */
+export function mcpServerNames(cfg: { mcpConfigPath?: string; mcpServers?: string[] }): string[] {
+  if (cfg.mcpServers) return [...cfg.mcpServers];
+  const ref = cfg.mcpConfigPath?.trim();
+  if (!ref) return [];
+  try {
+    const json = JSON.parse(ref.startsWith('{') ? ref : readFileSync(ref, 'utf8')) as { mcpServers?: Record<string, unknown> };
+    return Object.keys(json.mcpServers ?? {});
+  } catch {
+    return [];
+  }
+}
+
 export class ClaudeCliProvider implements Provider {
   readonly model: string;
   /** R2-F4: per-CALLER claude session map — one provider instance may serve many
-   *  Lionidas sessions; each keeps its own --resume continuity. A null/unset key
+   *  consumer sessions; each keeps its own --resume continuity. A null/unset key
    *  falls back to the legacy single-session behavior (back-compat). */
   private readonly sessionIds = new Map<string, string>();
   private sessionId: string | null = null;
   private child: ChildProcess | null = null;
 
-  constructor(private cfg: ProviderConfig & { binPath?: string; policyClass?: 'read' | 'draft' | 'act'; env?: Record<string, string>; mcpConfigPath?: string }) {
+  constructor(private cfg: ProviderConfig & { binPath?: string; policyClass?: 'read' | 'draft' | 'act'; env?: Record<string, string>; mcpConfigPath?: string; mcpServers?: string[] }) {
     this.model = cfg.model || 'claude-cli';
   }
 
   /** map policy → claude tool allowlist (defense in depth; the registry is the real gate) */
   private allowedTools(): string[] {
-    // rev15: Bash is NEVER granted — the Lionidas registry rides MCP and all
+    // rev15: Bash is NEVER granted — the consumer's registry rides MCP and all
     // data access flows through policy-gated tools. Read/Grep/Glob stay for
     // the agent's own scratch context; file writes stay draft-class.
     // rev16: filesystem access is READ-ONLY at the harness level. Drafting
-    // flows through the Lionidas registry tools (case.draft.* etc.) which
-    // persist via the server, never by editing files in place.
+    // flows through the consumer's registry tools, which persist via its
+    // server, never by editing files in place.
     // rev17c: the MCP server tools are ALLOWED by prefix — acceptEdits still
     // prompts for anything not allowlisted (headless = denied). The deny-list
     // remains the wall for Bash/Web/Task/Notebook.
-    void this.cfg;
+    // v0.8.1: the MCP prefixes come from the consumer (cfg.mcpServers, else the
+    // server names in --mcp-config) — Butler names no consumer's server.
+    const mcp = mcpServerNames(this.cfg).map((name) => `mcp__${name}`);
     // v0.6.2 editor mode (cwd set = worktree turn): grant native file editing so
     // the model applies edits inside the worktree — Bash/git stay HARD-denied;
     // the host owns all git operations. Non-cwd turns stay read-only.
     const cwd = (this.cfg as { cwd?: string }).cwd;
-    if (cwd) return ['Read', 'Grep', 'Glob', 'LS', 'Edit', 'Write', 'NotebookRead', 'mcp__lionidas'];
-    return ['Read', 'Grep', 'Glob', 'LS', 'mcp__lionidas'];
+    if (cwd) return ['Read', 'Grep', 'Glob', 'LS', 'Edit', 'Write', 'NotebookRead', ...mcp];
+    return ['Read', 'Grep', 'Glob', 'LS', ...mcp];
   }
 
   async complete(
@@ -148,7 +167,7 @@ export class ClaudeCliProvider implements Provider {
       // the policy-gated MCP registry.
       '--disallowedTools', 'Bash', 'WebSearch', 'WebFetch', 'Task', 'NotebookEdit',
     ];
-    // MCP mount (Lionidas tools as REAL registry tools — policy-gated, audited —
+    // MCP mount (the consumer's tools as REAL registry tools — policy-gated, audited —
     // instead of the model shelling out with Bash/sqlite3)
     const mcp = (this.cfg as { mcpConfigPath?: string }).mcpConfigPath;
     if (mcp) args.push('--mcp-config', mcp);
@@ -381,6 +400,6 @@ export class ClaudeCliProvider implements Provider {
   }
 }
 
-export function claudeCliProvider(cfg: ExecutorConfig & { binPath?: string; policyClass?: 'read' | 'draft' | 'act'; env?: Record<string, string>; mcpConfigPath?: string; cwd?: string }): Provider {
+export function claudeCliProvider(cfg: ExecutorConfig & { binPath?: string; policyClass?: 'read' | 'draft' | 'act'; env?: Record<string, string>; mcpConfigPath?: string; mcpServers?: string[]; cwd?: string }): Provider {
   return new ClaudeCliProvider(cfg);
 }

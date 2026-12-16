@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { claudeCliProvider } from '../src/provider/claude-cli.ts';
+import { claudeCliProvider, mcpServerNames } from '../src/provider/claude-cli.ts';
 import type { ProviderResponse } from '../src/provider/types.ts';
 
 /** Fake claude binary: records argv, replies with a stream-json result.
@@ -30,7 +30,7 @@ describe('claude-cli permission matrix (the rev15-17 lessons, locked in)', () =>
     const argvFile = join(dir, 'argv');
     process.env['FAKE_CLAUDE_ARGV'] = argvFile;
 
-    const p = claudeCliProvider({ kind: 'claude-cli', baseUrl: 'http://x', apiKey: 'k', model: 'm', binPath: bin });
+    const p = claudeCliProvider({ kind: 'claude-cli', baseUrl: 'http://x', apiKey: 'k', model: 'm', binPath: bin, mcpServers: ['app'] });
     const res: ProviderResponse = await p.complete([{ role: 'user', content: 'hi' }], [], { remainingMs: 5_000 });
     expect(res.message.content).toBe('ok');
 
@@ -43,7 +43,7 @@ describe('claude-cli permission matrix (the rev15-17 lessons, locked in)', () =>
     // NEVER bypass: bypassPermissions ignores every list
     expect(argv).not.toContain('bypassPermissions');
     // MCP tools pre-granted (acceptEdits prompts for unlisted → headless deny)
-    expect(argv).toContain('mcp__lionidas');
+    expect(argv).toContain('mcp__app');
   });
 
   it('file tools stay read-only regardless of policy class', async () => {
@@ -59,12 +59,48 @@ describe('claude-cli permission matrix (the rev15-17 lessons, locked in)', () =>
     process.env['FAKE_CLAUDE_ARGV'] = argvFile;
 
     for (const policyClass of ['read', 'draft', 'act'] as const) {
-      const p = claudeCliProvider({ kind: 'claude-cli', baseUrl: 'http://x', apiKey: 'k', model: 'm', binPath: bin, policyClass });
+      const p = claudeCliProvider({ kind: 'claude-cli', baseUrl: 'http://x', apiKey: 'k', model: 'm', binPath: bin, policyClass, mcpServers: ['app'] });
       await p.complete([{ role: 'user', content: 'hi' }], [], { remainingMs: 5_000 });
       const argv = readFileSync(argvFile, 'utf8');
-      expect(argv).toContain('--allowedTools Read Grep Glob LS mcp__lionidas');
+      expect(argv).toContain('--allowedTools Read Grep Glob LS mcp__app');
       expect(argv).not.toMatch(/--allowedTools[^-]*\bEdit\b/);
       expect(argv).not.toMatch(/--allowedTools[^-]*\bWrite\b/);
     }
+  });
+
+  it('grants MCP prefixes only for servers the consumer names — never a built-in one', async () => {
+    const { writeFileSync, mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'perm3-'));
+    const file = join(dir, 'mcp.json');
+    writeFileSync(file, JSON.stringify({ mcpServers: { notes: {}, tickets: {} } }));
+
+    expect(mcpServerNames({})).toEqual([]);
+    expect(mcpServerNames({ mcpConfigPath: file })).toEqual(['notes', 'tickets']);
+    expect(mcpServerNames({ mcpConfigPath: '{"mcpServers":{"inline":{}}}' })).toEqual(['inline']);
+    // explicit list wins over the config file
+    expect(mcpServerNames({ mcpConfigPath: file, mcpServers: ['notes'] })).toEqual(['notes']);
+    // unreadable / malformed config fails closed
+    expect(mcpServerNames({ mcpConfigPath: join(dir, 'missing.json') })).toEqual([]);
+    writeFileSync(file, 'not json');
+    expect(mcpServerNames({ mcpConfigPath: file })).toEqual([]);
+  });
+
+  it('without MCP servers the allowlist carries no mcp__ prefix', async () => {
+    const { writeFileSync, chmodSync, mkdtempSync, readFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'perm4-'));
+    const bin = join(dir, 'claude-fake');
+    writeFileSync(bin, fakeClaude().script);
+    chmodSync(bin, 0o755);
+    const argvFile = join(dir, 'argv');
+    process.env['FAKE_CLAUDE_ARGV'] = argvFile;
+    const p = claudeCliProvider({ kind: 'claude-cli', baseUrl: 'http://x', apiKey: 'k', model: 'm', binPath: bin });
+    await p.complete([{ role: 'user', content: 'hi' }], [], { remainingMs: 5_000 });
+    const argv = readFileSync(argvFile, 'utf8');
+    expect(argv).toContain('--allowedTools Read Grep Glob LS --');
+    expect(argv).not.toContain('mcp__');
   });
 });
