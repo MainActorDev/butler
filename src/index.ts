@@ -15,6 +15,13 @@ export type { ButlerEvent, ButlerEventType, EventBase, EventUsage, Cost, ServedR
 export { costOf, normalizeUsage, pricingFor } from './telemetry/pricing.ts';
 export type { PriceTable } from './telemetry/pricing.ts';
 export { newTraceId, newSpanId, traceIdFrom } from './telemetry/ids.ts';
+export { memorySink, SqliteTelemetrySink } from './telemetry/sinks/sqlite.ts';
+export type { SpanKind, SpanNode, TraceSummary, UsageRow, TokenTotals } from './telemetry/sinks/sqlite.ts';
+export { otlpHttpExporter, toOtlpSpan, otlpBody } from './telemetry/sinks/otlp.ts';
+export type { OtlpExporterOptions, OtlpExporterStats } from './telemetry/sinks/otlp.ts';
+export { OTEL, OPERATION } from './telemetry/otel-names.ts';
+export { importLiteLLMPrices, applyPrices, candidateKeys } from './telemetry/prices-import.ts';
+export type { PriceImport, PriceMatch } from './telemetry/prices-import.ts';
 
 // Stage 2 — tools + policy + memory
 export { ToolRegistry, PolicyRefusal, READ_ONLY, DRAFT, ACT, permits } from './tools.ts';
