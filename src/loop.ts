@@ -139,9 +139,11 @@ export interface LoopDeps {
 
 const byteLength = (s: string | null | undefined): number => (s ? Buffer.byteLength(s, 'utf8') : 0);
 
-/** the loop's error code for a failure seen at the provider seam (span status only; the loop still classifies) */
-function errorCodeOf(err: unknown, callerAborted: boolean): string {
+/** the loop's error code for a failure seen at the provider seam (span status only; the loop still classifies).
+ *  `callSignal` is the call's composed signal: aborted while the caller's isn't = the loop's wall ran out. */
+function errorCodeOf(err: unknown, callerAborted: boolean, callSignal: AbortSignal | undefined): string {
   if (callerAborted) return 'ABORTED';
+  if (callSignal?.aborted) return 'BUDGET_EXCEEDED';
   if (err instanceof LoopError) return err.code;
   if (err instanceof ProviderError) return err.code;
   if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) return 'PROVIDER_TIMEOUT';
@@ -212,7 +214,10 @@ async function runLoopInner(systemPrompt: string, userMessage: string, deps: Loo
         ...rt.envelope(spanId),
       });
     };
-    const before = await intercept<ModelCallValue, ModelCallValue>(tel.interceptors, 'beforeModelCall', rt.hookCtx(spanId, hop), { messages: msgs, tools }, (_c, m) => ({ messages: m.messages, tools: m.tools }));
+    // hooks get copies of the messages: an interceptor that edits them in place (instead of returning `modify`)
+    // can't change the transcript
+    const hookMsgs = tel.interceptors.some((i) => i.beforeModelCall) ? msgs.map((m) => ({ ...m })) : msgs;
+    const before = await intercept<ModelCallValue, ModelCallValue>(tel.interceptors, 'beforeModelCall', rt.hookCtx(spanId, hop), { messages: hookMsgs, tools }, (_c, m) => ({ messages: m.messages, tools: m.tools }));
     if (!before.ok) {
       end('denied', { errorCode: 'HOOK_DENIED', decisions: before.notes });
       throw new LoopError(`HOOK_DENIED: model call refused by ${before.hook}: ${before.reason}`, 'HOOK_DENIED', messages, 'hook-denied');
@@ -221,7 +226,7 @@ async function runLoopInner(systemPrompt: string, userMessage: string, deps: Loo
     try {
       res = await deps.provider.complete(before.value.messages, before.value.tools, opts);
     } catch (err) {
-      end('error', { errorCode: errorCodeOf(err, deps.signal?.aborted === true), decisions: before.notes });
+      end('error', { errorCode: errorCodeOf(err, deps.signal?.aborted === true, opts.signal), decisions: before.notes });
       throw err;
     }
     const after = await intercept<ModelResultValue, ModelResultValue>(tel.interceptors, 'afterModelCall', rt.hookCtx(spanId, hop), { message: res.message }, (_c, m) => ({ message: m.message }));

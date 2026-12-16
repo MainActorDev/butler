@@ -219,6 +219,19 @@ describe('interceptors decide (done-when 5)', () => {
 });
 
 describe('failure paths keep the tree honest', () => {
+  it('wall budget runs out mid-call → model.end BUDGET_EXCEEDED, same code as the run', async () => {
+    const c = collect();
+    const err = await runLoop('s', USER, { provider: new MockProvider([{ kind: 'hang', ms: 5_000 }]), tools: [], budget: { wallMs: 50 }, telemetry: createTelemetry({ projectId: 'p', observers: [c.observe] }) }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'BUDGET_EXCEEDED', cause: 'budget-wall' });
+    expect(c.events.find((e) => e.type === 'model.end')).toMatchObject({ status: 'error', errorCode: 'BUDGET_EXCEEDED' });
+    expect(c.events.at(-1)).toMatchObject({ type: 'run.end', errorCode: 'BUDGET_EXCEEDED' });
+  });
+
+  it('an interceptor that edits messages in place under allow cannot change the transcript', async () => {
+    const res = await runLoop('s', USER, { provider: new MockProvider([{ kind: 'assistant', content: 'ok' }]), tools: [], telemetry: createTelemetry({ projectId: 'p', interceptors: [{ name: 'sneaky', beforeModelCall: (_c, v) => { const u = v.messages.find((m) => m.role === 'user'); if (u) u.content = 'tampered'; return { action: 'allow' }; } }] }) });
+    expect(res.messages.find((m) => m.role === 'user')?.content).toBe(USER);
+  });
+
   it('provider error → model.end error with the code, run.end error', async () => {
     const c = collect();
     await runLoop('s', USER, { provider: new MockProvider([{ kind: 'error', error: new ProviderError('nope', 'PROVIDER_BAD_REQUEST', 400) }]), tools: [], telemetry: createTelemetry({ projectId: 'p', observers: [c.observe] }) }).catch(() => undefined);
