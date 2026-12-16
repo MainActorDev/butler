@@ -21,7 +21,7 @@ const telemetry = createTelemetry({
   prices: { 'gpt-4o-mini': { inputPerMTok: 0.15, outputPerMTok: 0.6 } }, // for providers used without the router
 });
 
-await registerConversationApi(app, { /* …your deps… */, telemetry });  // or runLoop(…, { telemetry, trace })
+await registerConversationApi(app, { ...yourConversationDeps, telemetry }); // or runLoop(…, { telemetry, trace })
 ```
 
 Where it is wired: `runLoop` (`telemetry`, `trace`), the conversation API

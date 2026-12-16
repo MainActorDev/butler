@@ -31,3 +31,18 @@ Verdict: **Ready for implementation — awaiting operator go.** No questions for
 
 ## What a paper review can't certify
 Runtime correctness of the hook ordering under concurrency, sqlite write latency under load, and OTLP compatibility with real backends (Langfuse/Phoenix are not exercised; a fake receiver is). These need the stage tests and, optionally, the operator's live drill.
+
+## Code review — PR #27 (agent self-review before merge, on the user's "you can do your own review and merge")
+
+Read: the full `src/` diff (loop, telemetry, provider, propagation sites), sinks, demo, tests.
+
+| ID | Sev | Finding | Fix | Verified |
+|---|---|---|---|---|
+| C1 | Low | A model call cut by the loop's wall was spanned `PROVIDER_TIMEOUT` while the run ended `BUDGET_EXCEEDED` | span code reads the call's composed signal: aborted without a caller abort = `BUDGET_EXCEEDED` | new test; mutation red |
+| C2 | Low | `beforeModelCall` received the live message objects: a hook editing them in place under `allow` could rewrite the transcript, breaking "modify changes what is sent only" | hooks get shallow copies (only when a `beforeModelCall` hook exists) | new test; mutation red |
+| C3 | Low | `bin/butler-prices.ts` missing from `package.json` `bin` | added | — |
+| C4 | Low | guide snippet was not valid TS (`{ /* … */, telemetry }`) | fixed | — |
+
+Accepted as is (noted): observers share one event object, so an observer that mutates it affects later observers (documented contract: observers read); `traces()` uses per-row subqueries over the indexed `trace_id` (fine at its 500-row cap); usage days are UTC.
+
+Verdict: no blockers; merge after CI.
