@@ -500,7 +500,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       };
       let saved: Promise<void> = Promise.resolve();
       const loopDeps: Parameters<typeof runLoop>[2] = {
-        sessionKey: id, // R2-F4: per-Lionidas-session claude --resume isolation
+        sessionKey: id, // R2-F4: per-session claude --resume isolation
         ...(imageParts.length ? { images: imageParts } : {}),
         ...(deps.maxImagesPerTurn !== undefined ? { maxImagesPerTurn: deps.maxImagesPerTurn } : {}),
         // prior turns only — the current message rides as userMessage; a
