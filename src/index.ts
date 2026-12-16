@@ -5,7 +5,23 @@ export const BUTLER_VERSION = '0.8.0';
 // Stage 1 — provider + loop
 export * from './provider/index.ts';
 export { runLoop, LoopError, DEFAULT_BUDGET } from './loop.ts';
-export type { LoopBudget, LoopTool, LoopDeps, LoopResult, TurnEvent, FinalAnswer } from './loop.ts';
+export type { LoopBudget, LoopTool, LoopDeps, LoopResult, TurnEvent, FinalAnswer, LoopErrorCause, LoopErrorCode } from './loop.ts';
+
+// Wave 0 — telemetry: events, hooks, cost (plan 20261215T064704Z)
+export { createTelemetry, intercept, RunTrace, PROJECT_ID_RE } from './telemetry/hooks.ts';
+export type { Telemetry, TelemetryOptions, TelemetryStats, Observer, Interceptor, HookCtx, Decision, TraceContext, ModelCallValue, ModelResultValue, ToolCallValue, ToolResultValue } from './telemetry/hooks.ts';
+export { TELEMETRY_SCHEMA_VERSION } from './telemetry/events.ts';
+export type { ButlerEvent, ButlerEventType, EventBase, EventUsage, Cost, ServedRef, DecisionNote, AgentRef, SpanStatus } from './telemetry/events.ts';
+export { costOf, normalizeUsage, pricingFor } from './telemetry/pricing.ts';
+export type { PriceTable } from './telemetry/pricing.ts';
+export { newTraceId, newSpanId, traceIdFrom } from './telemetry/ids.ts';
+export { memorySink, SqliteTelemetrySink } from './telemetry/sinks/sqlite.ts';
+export type { SpanKind, SpanNode, TraceSummary, UsageRow, TokenTotals } from './telemetry/sinks/sqlite.ts';
+export { otlpHttpExporter, toOtlpSpan, otlpBody } from './telemetry/sinks/otlp.ts';
+export type { OtlpExporterOptions, OtlpExporterStats } from './telemetry/sinks/otlp.ts';
+export { OTEL, OPERATION } from './telemetry/otel-names.ts';
+export { importLiteLLMPrices, applyPrices, candidateKeys } from './telemetry/prices-import.ts';
+export type { PriceImport, PriceMatch } from './telemetry/prices-import.ts';
 
 // Stage 2 — tools + policy + memory
 export { ToolRegistry, PolicyRefusal, READ_ONLY, DRAFT, ACT, permits } from './tools.ts';

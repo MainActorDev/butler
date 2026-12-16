@@ -1,6 +1,23 @@
-## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout; final answer at the wall)
+## [Unreleased] (detached send, server-owned queue, steering, push-on-append; per-source chunk budget; stop as abort, non-streamed tool narration; per-model call timeout; final answer at the wall; wave 0 telemetry)
+
+### Added — wave 0 telemetry (plan `plans/20261215T064704Z-butler-ai-platform-plan.md`)
+- **Events + hooks.** `createTelemetry({ projectId, observers, interceptors, prices })`; `runLoop` emits
+  `run/model/tool` start+end events (schema v1, OTel-shaped ids, sizes and codes — never content).
+  Interceptors `beforeModelCall` / `afterModelCall` / `beforeToolCall` / `afterToolCall` allow, deny or modify
+  and fail closed. A denied model call is `LoopError` `HOOK_DENIED` with the new cause `hook-denied`.
+- **Propagation.** Conversation turns (`chat.turn`), ACP turns (`acp.turn`), fan-out children (same trace,
+  under the `agent.spawn` span; tools get `ctx.trace`), workflows (one trace per workflow run, across pauses).
+- **Cost.** `ProviderResponse.served` (which model answered; the router adds the member, attempts and its
+  `pricing`), cache tokens on `usage`, `ModelDef.pricing` (USD per million tokens, validated). Unknown price =
+  `null`, never 0. `bin/butler-prices.ts` fills prices from a LiteLLM-format file you download.
+- **Sinks.** `SqliteTelemetrySink` (spans + usage ledger; `traces`, `trace`, `usage` reads), `memorySink`,
+  `otlpHttpExporter` (OTLP/HTTP JSON via fetch, no SDK; names in `src/telemetry/otel-names.ts`).
+- **Demo.** Every demo turn is traced and priced in project `demo`; `BUTLER_OTLP_ENDPOINT` ships OTLP.
 
 ### Changed
+- **Anthropic `promptTokens` now includes cache read + cache write tokens** (as claude-cli already counted).
+  The advisory token meter shows the real context size; fan-out children, which run with a hard token cap,
+  now count cached input toward it — a cache-heavy Anthropic child can stop earlier than before.
 - **claude-cli MCP allowlist comes from the consumer** — `--allowedTools` no longer hard-codes `mcp__lionidas`.
   The `mcp__<name>` prefixes come from a new `mcpServers` option, else from the server names declared in
   `mcpConfigPath` (file path or inline JSON). A missing or malformed config grants no MCP tools. A config that

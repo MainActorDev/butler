@@ -3,10 +3,14 @@
  *  never a crash; invalid tool calls get ONE structured repair prompt; budgets
  *  (hops, tokens, wall clock) abort cleanly with partial transcript persisted
  *  via the persistence hook. */
-import type { ImagePart, Provider, ProviderMessage, ProviderTool } from './provider/index.ts';
+import type { ImagePart, Provider, ProviderMessage, ProviderResponse, ProviderTool } from './provider/index.ts';
 import { ProviderError, capImages } from './provider/index.ts';
 import type { TextBlockActivity } from './provider/activity.ts';
 import { createBlockTracker } from './provider/activity.ts';
+import { RunTrace, intercept, type ModelCallValue, type ModelResultValue, type Telemetry, type ToolCallValue, type ToolResultValue, type TraceContext } from './telemetry/hooks.ts';
+import type { DecisionNote, SpanStatus } from './telemetry/events.ts';
+import { newSpanId } from './telemetry/ids.ts';
+import { costOf, normalizeUsage, pricingFor } from './telemetry/pricing.ts';
 
 /** Loop failure codes. Budget/abort/invalid are loop-owned outcomes;
  *  PROVIDER_* codes classify provider failures (chat-reliability F3: the loop
@@ -29,7 +33,9 @@ export type LoopErrorCause =
   | 'budget-token'
   | 'caller-abort'
   | 'provider'
-  | 'tool-invalid';
+  | 'tool-invalid'
+  /** an interceptor denied a model call (wave 0 hooks) — not a provider outage, not a budget stop */
+  | 'hook-denied';
 
 export class LoopError extends Error {
   constructor(message: string, readonly code: LoopErrorCode, readonly partial: ProviderMessage[], override readonly cause?: LoopErrorCause, readonly status?: number) {
@@ -56,7 +62,7 @@ export interface LoopTool {
   parameters: Record<string, unknown>;
   /** the handler: may throw — the error becomes the observation. `deadlineAt` (epoch ms): when the tool should have
    *  returned — the wall, or the wall minus the final-answer reserve when the caller keeps one. */
-  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined; deadlineAt?: number }): Promise<string>;
+  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined; deadlineAt?: number; trace?: TraceContext }): Promise<string>;
 }
 
 /** Opt-in: when the work time runs out, one last model call (no tools) writes the turn's answer instead of the loop
@@ -125,6 +131,23 @@ export interface LoopDeps {
   /** opt-in final answer at the wall (see FinalAnswer); absent → the wall throws, as before */
   finalAnswer?: FinalAnswer;
   signal?: AbortSignal;
+  /** wave 0: events + hooks (createTelemetry). Absent → no events, no hooks: today's behaviour exactly. */
+  telemetry?: Telemetry;
+  /** where this run sits in a trace (session, parent run, agent); only read when `telemetry` is set */
+  trace?: TraceContext;
+}
+
+const byteLength = (s: string | null | undefined): number => (s ? Buffer.byteLength(s, 'utf8') : 0);
+
+/** the loop's error code for a failure seen at the provider seam (span status only; the loop still classifies).
+ *  `callSignal` is the call's composed signal: aborted while the caller's isn't = the loop's wall ran out. */
+function errorCodeOf(err: unknown, callerAborted: boolean, callSignal: AbortSignal | undefined): string {
+  if (callerAborted) return 'ABORTED';
+  if (callSignal?.aborted) return 'BUDGET_EXCEEDED';
+  if (err instanceof LoopError) return err.code;
+  if (err instanceof ProviderError) return err.code;
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) return 'PROVIDER_TIMEOUT';
+  return 'PROVIDER_FAILED';
 }
 
 function toolDefs(tools: LoopTool[]): ProviderTool[] {
@@ -132,6 +155,22 @@ function toolDefs(tools: LoopTool[]): ProviderTool[] {
 }
 
 export async function runLoop(systemPrompt: string, userMessage: string, deps: LoopDeps): Promise<LoopResult> {
+  if (!deps.telemetry) return runLoopInner(systemPrompt, userMessage, deps, null, { hop: 0 });
+  const rt = new RunTrace(deps.telemetry, deps.trace);
+  const progress = { hop: 0 };
+  rt.start();
+  try {
+    const result = await runLoopInner(systemPrompt, userMessage, deps, rt, progress);
+    rt.end({ status: 'ok', hops: result.hops, ...(result.stopReason ? { stopReason: result.stopReason } : {}) });
+    return result;
+  } catch (err) {
+    const aborted = err instanceof LoopError && err.cause === 'caller-abort';
+    rt.end({ status: aborted ? 'aborted' : 'error', hops: progress.hop, errorCode: err instanceof LoopError ? err.code : 'LOOP_FAILED' });
+    throw err;
+  }
+}
+
+async function runLoopInner(systemPrompt: string, userMessage: string, deps: LoopDeps, rt: RunTrace | null, progress: { hop: number }): Promise<LoopResult> {
   const budget = { ...DEFAULT_BUDGET, ...deps.budget };
   const started = Date.now();
   // prior conversation (memory): injected between system and the fresh user
@@ -152,6 +191,98 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
   const workAt = wallAt - reserve;
   const wallError = () => new LoopError(`wall budget exhausted after ${Date.now() - started}ms`, 'BUDGET_EXCEEDED', messages, 'budget-wall');
 
+  /** One model call. Without telemetry it IS provider.complete; with it, the call gets a span and the
+   *  before/after interceptors. A deny throws LoopError HOOK_DENIED (callers rethrow LoopErrors untouched). */
+  const callModel = async (hop: number, msgs: ProviderMessage[], tools: ProviderTool[], opts: Parameters<Provider['complete']>[2], finalAnswerCall: boolean): Promise<ProviderResponse> => {
+    if (!rt) return deps.provider.complete(msgs, tools, opts);
+    const tel = rt.telemetry;
+    const spanId = newSpanId();
+    const t0 = Date.now();
+    const requestedModel = deps.provider.model;
+    const fa = finalAnswerCall ? { finalAnswer: true as const } : {};
+    tel.emit({ type: 'model.start', name: 'model.call', hop, requestedModel, ...fa, ...rt.envelope(spanId) });
+    const end = (status: SpanStatus, extra: { errorCode?: string; res?: ProviderResponse; decisions?: DecisionNote[] }): void => {
+      const usage = extra.res ? normalizeUsage(extra.res.usage) : undefined;
+      const served = extra.res?.served;
+      tel.emit({
+        type: 'model.end', name: 'model.call', hop, requestedModel, status, ms: Date.now() - t0, ...fa,
+        ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+        ...(served ? { served: { model: served.model, ...(served.kind !== undefined ? { kind: served.kind } : {}), ...(served.modelId !== undefined ? { modelId: served.modelId } : {}), ...(served.provider !== undefined ? { provider: served.provider } : {}), ...(served.attempts !== undefined ? { attempts: served.attempts } : {}) } } : {}),
+        ...(extra.res ? { cost: costOf(usage, pricingFor(served, tel.prices, requestedModel)) } : {}),
+        ...(usage ? { usage } : {}),
+        ...(extra.decisions?.length ? { decisions: extra.decisions } : {}),
+        ...rt.envelope(spanId),
+      });
+    };
+    // hooks get copies of the messages: an interceptor that edits them in place (instead of returning `modify`)
+    // can't change the transcript
+    const hookMsgs = tel.interceptors.some((i) => i.beforeModelCall) ? msgs.map((m) => ({ ...m })) : msgs;
+    const before = await intercept<ModelCallValue, ModelCallValue>(tel.interceptors, 'beforeModelCall', rt.hookCtx(spanId, hop), { messages: hookMsgs, tools }, (_c, m) => ({ messages: m.messages, tools: m.tools }));
+    if (!before.ok) {
+      end('denied', { errorCode: 'HOOK_DENIED', decisions: before.notes });
+      throw new LoopError(`HOOK_DENIED: model call refused by ${before.hook}: ${before.reason}`, 'HOOK_DENIED', messages, 'hook-denied');
+    }
+    let res: ProviderResponse;
+    try {
+      res = await deps.provider.complete(before.value.messages, before.value.tools, opts);
+    } catch (err) {
+      end('error', { errorCode: errorCodeOf(err, deps.signal?.aborted === true, opts.signal), decisions: before.notes });
+      throw err;
+    }
+    const after = await intercept<ModelResultValue, ModelResultValue>(tel.interceptors, 'afterModelCall', rt.hookCtx(spanId, hop), { message: res.message }, (_c, m) => ({ message: m.message }));
+    const decisions = [...before.notes, ...after.notes];
+    if (!after.ok) {
+      end('denied', { errorCode: 'HOOK_DENIED', res, decisions }); // the tokens were spent: the span keeps usage + cost
+      throw new LoopError(`HOOK_DENIED: model answer refused by ${after.hook}: ${after.reason}`, 'HOOK_DENIED', messages, 'hook-denied');
+    }
+    if (after.value.message !== res.message) res = { ...res, message: after.value.message };
+    end('ok', { res, decisions });
+    return res;
+  };
+
+  /** tool span + interceptors around one tool call; returns the observation the model will see */
+  const runTool = async (hop: number, call: { id: string; function: { name: string; arguments: string } }, tool: LoopTool, args: Record<string, unknown>): Promise<{ obs: string; failed: boolean }> => {
+    if (!rt) {
+      try { return { obs: await tool.execute(args, { signal: deps.signal ?? undefined, deadlineAt: workAt }), failed: false }; }
+      catch (err) { return { obs: `error: ${err instanceof Error ? err.message : String(err)}`, failed: true }; }
+    }
+    const tel = rt.telemetry;
+    const spanId = newSpanId();
+    const t0 = Date.now();
+    const argBytes = byteLength(call.function.arguments);
+    tel.emit({ type: 'tool.start', name: 'tool.call', hop, tool: call.function.name, invocationId: call.id, argBytes, ...rt.envelope(spanId) });
+    const ctx = rt.hookCtx(spanId, hop);
+    const before = await intercept<ToolCallValue, { args: Record<string, unknown> }>(tel.interceptors, 'beforeToolCall', ctx, { tool: call.function.name, args }, (c, m) => ({ tool: c.tool, args: m.args }));
+    let obs: string;
+    let failed = false;
+    let status: SpanStatus = 'ok';
+    let decisions = before.notes;
+    if (!before.ok) {
+      obs = `error: refused by ${before.hook}: ${before.reason}`;
+      failed = true;
+      status = 'denied';
+    } else {
+      // `trace`: a run started by this tool (agent.spawn) joins this trace under the tool's span
+      try { obs = await tool.execute(before.value.args, { signal: deps.signal ?? undefined, deadlineAt: workAt, trace: rt.child({ parentSpanId: spanId }) }); }
+      catch (err) { obs = `error: ${err instanceof Error ? err.message : String(err)}`; failed = true; status = 'error'; }
+      const after = await intercept<ToolResultValue, { result: string }>(tel.interceptors, 'afterToolCall', ctx, { tool: call.function.name, args: before.value.args, result: obs, isError: failed }, (c, m) => ({ ...c, result: m.result }));
+      decisions = [...decisions, ...after.notes];
+      if (!after.ok) { obs = `error: result withheld by ${after.hook}: ${after.reason}`; failed = true; status = 'denied'; }
+      else obs = after.value.result;
+    }
+    tel.emit({ type: 'tool.end', name: 'tool.call', hop, tool: call.function.name, invocationId: call.id, status, argBytes, resultBytes: byteLength(obs), ms: Date.now() - t0, ...(status === 'error' ? { errorCode: 'TOOL_THREW' } : status === 'denied' ? { errorCode: 'HOOK_DENIED' } : {}), ...(decisions.length ? { decisions } : {}), ...rt.envelope(spanId) });
+    return { obs, failed };
+  };
+
+  /** a tool call that never reaches a tool (unknown name, unparseable arguments) still gets a span pair */
+  const toolSpanFailed = (hop: number, call: { id: string; function: { name: string; arguments: string } }, errorCode: string, obs: string): void => {
+    if (!rt) return;
+    const spanId = newSpanId();
+    const argBytes = byteLength(call.function.arguments);
+    rt.telemetry.emit({ type: 'tool.start', name: 'tool.call', hop, tool: call.function.name, invocationId: call.id, argBytes, ...rt.envelope(spanId) });
+    rt.telemetry.emit({ type: 'tool.end', name: 'tool.call', hop, tool: call.function.name, invocationId: call.id, status: 'error', errorCode, argBytes, resultBytes: byteLength(obs), ms: 0, ...rt.envelope(spanId) });
+  };
+
   /** The final-answer call: the prompt rides as a user message, no tools; its text is the turn's answer. Any failure
    *  (no time left, provider error, empty text) is today's wall error, so the caller's budget handling still applies. */
   const answerAtWall = async (hop: number): Promise<LoopResult> => {
@@ -163,14 +294,16 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
     const signal = AbortSignal.any(deps.signal ? [deadline, deps.signal] : [deadline]);
     let streamed = '';
     let res;
+    progress.hop = hop;
     try {
-      res = await deps.provider.complete(messages, [], {
+      res = await callModel(hop, messages, [], {
         remainingMs: left,
         signal,
         ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}),
         onDelta: (d: string) => { streamed += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); },
-      });
-    } catch {
+      }, true);
+    } catch (err) {
+      if (err instanceof LoopError) throw err; // a hook denial keeps its own code
       if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
       throw wallError();
     }
@@ -189,6 +322,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
   };
 
   for (let hop = 1; hop <= budget.maxHops; hop++) {
+    progress.hop = hop;
     if (deps.signal?.aborted) throw new LoopError('aborted by caller', 'ABORTED', messages, 'caller-abort');
     if (deps.finalAnswer && Date.now() >= workAt) return answerAtWall(hop);
     // with a final answer, a model call may use the work time only
@@ -218,7 +352,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
     try {
       // streaming: the EVENT always flows (WS UIs); the direct callback stays
       // opt-in for hosts that want it without the event bus
-      res = await deps.provider.complete(deps.maxImagesPerTurn === undefined ? messages : capImages(messages, deps.maxImagesPerTurn), toolDefs(deps.tools), { remainingMs, signal: wallSignal, ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}), onDelta: (d: string) => { streamedText += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); }, onTool: (e: { phase: 'call' | 'result'; name: string; invocationId?: string; arg?: string; result?: string; isError?: boolean }) => {
+      res = await callModel(hop, deps.maxImagesPerTurn === undefined ? messages : capImages(messages, deps.maxImagesPerTurn), toolDefs(deps.tools), { remainingMs, signal: wallSignal, ...(deps.sessionKey !== undefined ? { sessionKey: deps.sessionKey } : {}), onDelta: (d: string) => { streamedText += d; const bid = tracker?.onDelta(hop, d); deps.onDelta?.(d); deps.onEvent?.({ type: 'turn.delta', hop, detail: { delta: d, ...(bid !== undefined ? { blockId: bid } : {}) } }); }, onTool: (e: { phase: 'call' | 'result'; name: string; invocationId?: string; arg?: string; result?: string; isError?: boolean }) => {
           let out = e;
           if (e.invocationId === undefined) {
             const pending = harnessPending.get(e.name) ?? [];
@@ -235,8 +369,9 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
           }
           deps.onTool?.(out);
           deps.onEvent?.({ type: 'turn.tool', hop, detail: out });
-        } });
+        } }, false);
     } catch (err) {
+      if (err instanceof LoopError) throw err; // a hook denial keeps its own code
       // F3 classification, by precedence: an observed caller abort wins
       // (explicit Stop beats everything, even a concurrent wall expiry), then
       // the loop-owned wall, then the provider's own typed failure, then
@@ -312,6 +447,7 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
       const tool = deps.tools.find((t) => t.name === call.function.name);
       if (!tool) {
         const obs = `error: unknown tool "${call.function.name}" — available: ${deps.tools.map((t) => t.name).join(', ')}`;
+        toolSpanFailed(hop, call, 'TOOL_UNKNOWN', obs);
         const msg: ProviderMessage = { role: 'tool', content: obs, tool_call_id: call.id };
         messages.push(msg);
         deps.onMessage?.(msg, { hop, tokensIn: 0, tokensOut: 0 });
@@ -324,11 +460,14 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
       } catch {
         if (repairs++ < 1) {
           // ONE structured repair round: tell the model exactly what was wrong
-          const msg: ProviderMessage = { role: 'tool', content: `error: arguments for ${call.function.name} are not valid JSON — resend with a valid JSON object`, tool_call_id: call.id };
+          const repair = `error: arguments for ${call.function.name} are not valid JSON — resend with a valid JSON object`;
+          toolSpanFailed(hop, call, 'TOOL_ARGS_INVALID', repair);
+          const msg: ProviderMessage = { role: 'tool', content: repair, tool_call_id: call.id };
           messages.push(msg);
           deps.onMessage?.(msg, { hop, tokensIn: 0, tokensOut: 0 });
           continue;
         }
+        toolSpanFailed(hop, call, 'TOOL_ARGS_INVALID', '');
         throw new LoopError(`tool ${call.function.name} sent invalid JSON twice`, 'TOOL_CALL_INVALID', messages, 'tool-invalid');
       }
       deps.onEvent?.({ type: 'turn.tool', hop, detail: { phase: 'call', name: call.function.name } });
@@ -337,15 +476,11 @@ export async function runLoop(systemPrompt: string, userMessage: string, deps: L
       // per-invocation call/result callbacks so the transport's durable path
       // records them (previously runtime tools produced ZERO durable events).
       deps.onTool?.({ phase: 'call', name: call.function.name, invocationId: call.id, arg: call.function.arguments });
-      let obs: string;
-      let toolFailed = false;
-      try {
-        obs = await tool.execute(args, { signal: deps.signal ?? undefined, deadlineAt: workAt });
-      } catch (err) {
-        // handler throws become observations (ReAct) — the loop continues
-        obs = `error: ${err instanceof Error ? err.message : String(err)}`;
-        toolFailed = true;
-      }
+      // handler throws become observations (ReAct) — the loop continues; with telemetry the call also
+      // gets a span and the before/after interceptors (a deny is an error observation, like a policy refusal)
+      const ran = await runTool(hop, call, tool, args);
+      const obs = ran.obs;
+      const toolFailed = ran.failed;
       deps.onTool?.({ phase: 'result', name: call.function.name, invocationId: call.id, result: obs, isError: toolFailed });
       const msg: ProviderMessage = { role: 'tool', content: obs, tool_call_id: call.id };
       messages.push(msg);

@@ -1,11 +1,11 @@
 /** Deterministic mock provider — hermetic tests + demo drills without a live
  *  endpoint (plan Stage 1: scripted turns; supports hang simulation for the
  *  PROVIDER_TIMEOUT case). */
-import type { Provider, ProviderMessage, ProviderResponse, ProviderTool } from './types.ts';
+import type { Provider, ProviderMessage, ProviderResponse, ProviderTool, Usage } from './types.ts';
 import { ProviderError } from './types.ts';
 
 export type ScriptedTurn =
-  | { kind: 'assistant'; content: string | null; toolCalls?: ProviderMessage['tool_calls']; usage?: { promptTokens: number; completionTokens: number } }
+  | { kind: 'assistant'; content: string | null; toolCalls?: ProviderMessage['tool_calls']; usage?: Usage }
   | { kind: 'error'; error: ProviderError }
   | { kind: 'hang'; ms?: number };
 
@@ -36,6 +36,7 @@ export class MockProvider implements Provider {
       message: { role: 'assistant', content: turn.content, ...(turn.toolCalls ? { tool_calls: turn.toolCalls } : {}) },
       finishReason: turn.toolCalls ? 'tool_calls' : 'stop',
       usage: turn.usage ?? { promptTokens: 10, completionTokens: 5 },
+      served: { model: this.model, kind: 'mock' },
     };
   }
 }

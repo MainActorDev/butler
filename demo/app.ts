@@ -18,6 +18,10 @@ import { ingest } from '../src/sources/connector.ts';
 import { StorageRetriever } from '../src/memory/retrieval.ts';
 import type { TurnEvent } from '../src/loop.ts';
 import type { Policy } from '../src/tools.ts';
+import { createTelemetry, type Observer } from '../src/telemetry/hooks.ts';
+import { SqliteTelemetrySink } from '../src/telemetry/sinks/sqlite.ts';
+import { otlpHttpExporter } from '../src/telemetry/sinks/otlp.ts';
+import type { PriceTable } from '../src/telemetry/pricing.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TOKEN_GATE = process.env['DEMO_TOKEN'] ?? null; // optional bearer gate
@@ -55,11 +59,32 @@ export interface DemoBuild {
   storage: SqliteStorage;
   retriever: StorageRetriever;
   registry: ToolRegistry;
+  /** wave 0: the local trace store + cost ledger (same sqlite file as storage) */
+  telemetry: SqliteTelemetrySink;
   close(): Promise<void>;
 }
 
+/** Prices the demo charges. The mock's price is ILLUSTRATIVE (so the ledger shows a cost);
+ *  a live model is priced only when BUTLER_PRICE_INPUT_PER_MTOK and BUTLER_PRICE_OUTPUT_PER_MTOK are set. */
+export function demoPrices(env: Record<string, string | undefined> = process.env): PriceTable {
+  const prices: Record<string, { inputPerMTok: number; outputPerMTok: number }> = { 'mock-model': { inputPerMTok: 1, outputPerMTok: 2 } };
+  const input = Number(env['BUTLER_PRICE_INPUT_PER_MTOK']);
+  const output = Number(env['BUTLER_PRICE_OUTPUT_PER_MTOK']);
+  if (env['BUTLER_PROVIDER_BASE_URL'] && Number.isFinite(input) && Number.isFinite(output) && env['BUTLER_PRICE_INPUT_PER_MTOK'] && env['BUTLER_PRICE_OUTPUT_PER_MTOK']) {
+    prices[env['BUTLER_MODEL'] ?? 'gpt-4o-mini'] = { inputPerMTok: input, outputPerMTok: output };
+  }
+  return prices;
+}
+
 export async function buildDemo(opts?: { scripted?: ScriptedTurn[]; policy?: Policy }): Promise<DemoBuild> {
-  const storage = new SqliteStorage(process.env['DEMO_DB'] ?? join(HERE, 'demo.db'));
+  const dbPath = process.env['DEMO_DB'] ?? join(HERE, 'demo.db');
+  const storage = new SqliteStorage(dbPath);
+  // wave 0 telemetry: every turn is a run in project 'demo'; spans + usage land in the same file.
+  // BUTLER_OTLP_ENDPOINT (e.g. http://localhost:4318) also ships traces to an OTLP collector.
+  const telemetrySink = new SqliteTelemetrySink(dbPath);
+  const otlp = process.env['BUTLER_OTLP_ENDPOINT'] ? otlpHttpExporter({ endpoint: process.env['BUTLER_OTLP_ENDPOINT'] }) : null;
+  const observers: Observer[] = [telemetrySink.observe, ...(otlp ? [otlp.observe] : [])];
+  const telemetry = createTelemetry({ projectId: process.env['DEMO_PROJECT_ID'] ?? 'demo', observers, prices: demoPrices() });
   const app = Fastify();
   await app.register(websocket);
 
@@ -180,12 +205,13 @@ export async function buildDemo(opts?: { scripted?: ScriptedTurn[]; policy?: Pol
     storage, provider, registry, policy,
     systemPrompt: 'You are a spec-drafting assistant. Search docs, draft specs as JSON, validate them with spec.validate, and cite document sha256s. Never claim validity without the validator.',
     emit,
+    telemetry,
   });
   await mountMcp(app, { registry, policy, serverInfo: { name: 'butler-demo', version: '0.1.0' } });
 
   return {
-    app, storage, retriever, registry,
-    async close() { await app.close(); storage.close(); },
+    app, storage, retriever, registry, telemetry: telemetrySink,
+    async close() { await app.close(); await otlp?.close(); telemetrySink.close(); storage.close(); },
   };
 }
 

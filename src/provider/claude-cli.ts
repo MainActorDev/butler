@@ -379,7 +379,10 @@ export class ClaudeCliProvider implements Provider {
           usage: u ? {
             promptTokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
             completionTokens: u.output_tokens ?? 0,
+            ...(u.cache_read_input_tokens ? { cacheReadTokens: u.cache_read_input_tokens } : {}),
+            ...(u.cache_creation_input_tokens ? { cacheWriteTokens: u.cache_creation_input_tokens } : {}),
           } : null,
+          served: { model: this.model, kind: 'claude-cli' },
           finishReason: 'stop',
         });
       });

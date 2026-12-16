@@ -18,6 +18,7 @@ import type { LoopTool } from '../loop.ts';
 import type { Provider, ProviderMessage } from '../provider/types.ts';
 import { EventSink, type Effect } from './event-sink.ts';
 import type { UsageMeters } from './turn-engine.ts';
+import type { Telemetry } from '../telemetry/hooks.ts';
 
 export interface EffectWorkerDeps {
   sink: EventSink;
@@ -33,6 +34,8 @@ export interface EffectWorkerDeps {
   signal?: AbortSignal;
   /** cost runaway guard — the ONLY hard cost stop (decision 4) */
   runawayCost?: number;
+  /** wave 0: each turn is a run in the telemetry, session = the ACP session */
+  telemetry?: Telemetry;
 }
 
 const COMPACT_THRESHOLD = 0.8; // auto-compact at 80% of window (plan decision 4)
@@ -83,6 +86,7 @@ export class EffectWorker {
 
     try {
       const result = await runLoop(this.deps.systemPrompt, prompt, {
+        ...(this.deps.telemetry ? { telemetry: this.deps.telemetry, trace: { sessionId, name: 'acp.turn' } } : {}),
         provider: this.deps.provider,
         tools: this.deps.tools,
         ...(this.deps.history !== undefined ? { history: this.deps.history } : {}),

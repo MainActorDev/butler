@@ -39,6 +39,7 @@
     "yaml": "^2.9.0"
   },
   "bin": {
-    "butler-mcp": "bin/butler-mcp.ts"
+    "butler-mcp": "bin/butler-mcp.ts",
+    "butler-prices": "bin/butler-prices.ts"
   }
 }

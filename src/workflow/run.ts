@@ -11,6 +11,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { runLoop } from '../loop.ts';
+import type { Telemetry } from '../telemetry/hooks.ts';
+import { newSpanId, traceIdFrom } from '../telemetry/ids.ts';
 import type { EventSink } from '../orchestrate/event-sink.ts';
 import type { LoopTool } from '../loop.ts';
 import type { ProviderMessage } from '../provider/types.ts';
@@ -32,7 +34,13 @@ export interface WorkflowDeps {
   emit?: (event: { type: string; runId: string; stageId?: string; detail?: unknown }) => void;
   /** R2-F3: note embedder for retrieval-based memory injection */
   embedder?: import('../embeddings/index.ts').EmbeddingProvider;
+  /** wave 0: a workflow span per runWorkflow call; stage runs hang under it. The trace id comes from the
+   *  workflow run id, so a run resumed after a pause or a crash stays in one trace. */
+  telemetry?: Telemetry;
 }
+
+/** the workflow span of one runWorkflow call (set once the run id is known) */
+interface WorkflowSpan { traceId: string; spanId: string; runId: string; startedAt: number; specId: string }
 
 export class WorkflowError extends Error {
   constructor(message: string) {
@@ -63,6 +71,30 @@ export async function runWorkflow(
   deps: WorkflowDeps,
   init: { input?: unknown; runId?: string },
 ): Promise<RunOutcome> {
+  if (!deps.telemetry) return runWorkflowInner(spec, deps, init, null);
+  const tel = deps.telemetry;
+  const holder: { span: WorkflowSpan | null } = { span: null };
+  const endSpan = (status: 'ok' | 'error' | 'paused', errorCode?: string): void => {
+    const s = holder.span;
+    if (!s) return;
+    tel.emit({ type: 'workflow.end', name: 'workflow.run', workflowId: s.specId, status, ms: Date.now() - s.startedAt, ...(errorCode !== undefined ? { errorCode } : {}), traceId: s.traceId, spanId: s.spanId, runId: s.spanId, sessionId: s.runId });
+  };
+  try {
+    const out = await runWorkflowInner(spec, deps, init, holder);
+    endSpan(out.status === 'done' ? 'ok' : out.status === 'failed' ? 'error' : 'paused', out.status === 'failed' ? 'WORKFLOW_FAILED' : undefined);
+    return out;
+  } catch (err) {
+    endSpan('error', err instanceof WorkflowError ? 'WORKFLOW_ERROR' : 'WORKFLOW_FAILED');
+    throw err;
+  }
+}
+
+async function runWorkflowInner(
+  spec: WorkflowSpec,
+  deps: WorkflowDeps,
+  init: { input?: unknown; runId?: string },
+  holder: { span: WorkflowSpan | null } | null,
+): Promise<RunOutcome> {
   let run: WorkflowRunRow;
   if (init.runId) {
     const existing = await deps.workflow.getWorkflowRun(init.runId);
@@ -82,6 +114,11 @@ export async function runWorkflow(
     });
   }
   deps.emit?.({ type: 'workflow.started', runId: run.id });
+  if (holder && deps.telemetry) {
+    const span: WorkflowSpan = { traceId: traceIdFrom(`workflow:${run.id}`), spanId: newSpanId(), runId: run.id, startedAt: Date.now(), specId: spec.id };
+    holder.span = span;
+    deps.telemetry.emit({ type: 'workflow.start', name: 'workflow.run', workflowId: spec.id, traceId: span.traceId, spanId: span.spanId, runId: span.spanId, sessionId: run.id });
+  }
 
   // stage inputs: first stage gets the run input; later stages get handoff outputs
   const stageRows = await deps.workflow.workflowStages(run.id);
@@ -172,6 +209,7 @@ export async function runWorkflow(
     };
     const result = await runLoop(resolved.systemPrompt, JSON.stringify(vin.value), {
       sessionKey: run.id, // R2-F4: each workflow run is its own claude session
+      ...(holder?.span && deps.telemetry ? { telemetry: deps.telemetry, trace: { traceId: holder.span.traceId, parentSpanId: holder.span.spanId, sessionId: run.id, agent: { id: stage.profileId }, name: `stage.${stage.id}` } } : {}),
       provider: resolved.provider,
       tools: resolved.tools.map((name) => toolFromRegistry(name, deps.registry, resolved.policy, { sessionId: run.id })),
       ...(resolved.budgets ? { budget: resolved.budgets } : {}),

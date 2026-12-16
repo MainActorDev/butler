@@ -14,12 +14,22 @@ import {
   type ProviderResponse,
   type ProviderTool,
   type RetryPolicy,
+  type Usage,
 } from './types.ts';
+
+interface OpenAIUsage { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } | null }
 
 interface ChatCompletionResponse {
   choices?: Array<{ message?: { role: string; content?: string | null; tool_calls?: ProviderMessage['tool_calls'] }; finish_reason?: string | null }>;
-  usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
+  usage?: OpenAIUsage | null;
   error?: { message?: string } | string;
+}
+
+/** OpenAI usage → Butler usage. `cached_tokens` is already part of `prompt_tokens`. */
+export function openAIUsage(u: OpenAIUsage | null | undefined): Usage | null {
+  if (!u) return null;
+  const cached = u.prompt_tokens_details?.cached_tokens ?? 0;
+  return { promptTokens: u.prompt_tokens ?? 0, completionTokens: u.completion_tokens ?? 0, ...(cached > 0 ? { cacheReadTokens: cached } : {}) };
 }
 
 export class OpenAICompatProvider implements Provider {
@@ -86,7 +96,7 @@ export class OpenAICompatProvider implements Provider {
           let content = '';
           const toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = [];
           let finishReason: string | null = null;
-          let usage: { promptTokens: number; completionTokens: number } | null = null;
+          let usage: Usage | null = null;
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buf = '';
@@ -104,11 +114,11 @@ export class OpenAICompatProvider implements Provider {
               try {
                 const j = JSON.parse(payload) as {
                   choices?: Array<{ delta?: { content?: string | null; tool_calls?: Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }> }; finish_reason?: string | null }>;
-                  usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
+                  usage?: OpenAIUsage | null;
                 };
                 const ch = j.choices?.[0];
                 if (ch?.finish_reason) finishReason = ch.finish_reason;
-                if (j.usage) usage = { promptTokens: j.usage.prompt_tokens ?? 0, completionTokens: j.usage.completion_tokens ?? 0 };
+                if (j.usage) usage = openAIUsage(j.usage);
                 const d = ch?.delta?.content;
                 if (d) { content += d; opts.onDelta(d); }
                 for (const tc of ch?.delta?.tool_calls ?? []) {
@@ -127,6 +137,7 @@ export class OpenAICompatProvider implements Provider {
             message: { role: 'assistant', content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
             finishReason,
             usage,
+            served: { model: this.model, kind: 'openai', attempts: attempt },
           };
         }
         if (res.ok) {
@@ -141,7 +152,8 @@ export class OpenAICompatProvider implements Provider {
               ...(choice.message.tool_calls ? { tool_calls: choice.message.tool_calls } : {}),
             },
             finishReason: choice.finish_reason ?? null,
-            usage: body.usage ? { promptTokens: body.usage.prompt_tokens ?? 0, completionTokens: body.usage.completion_tokens ?? 0 } : null,
+            usage: openAIUsage(body.usage),
+            served: { model: this.model, kind: 'openai', attempts: attempt },
           };
         }
 
