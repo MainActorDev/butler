@@ -7,6 +7,7 @@
 
 import type { Provider } from '../provider/index.ts';
 import { runLoop, type LoopBudget, type LoopTool, type TurnEvent } from '../loop.ts';
+import type { Telemetry, TraceContext } from '../telemetry/hooks.ts';
 import type { Storage } from '../memory/contract.ts';
 import { createHash } from 'node:crypto';
 
@@ -35,6 +36,8 @@ export interface SupervisorDeps {
   tools: LoopTool[];
   parentSessionId: string;
   emit?: (e: TurnEvent & { sessionId: string; child?: string }) => void;
+  /** wave 0: children emit events too; with a parent trace they join it (agent.spawn passes its tool span) */
+  telemetry?: Telemetry;
 }
 
 /** Derive child budgets from the parent's REMAINING allowance (plan D).
@@ -54,7 +57,7 @@ export function childBudgets(parent: Partial<LoopBudget>, n: number, elapsedMs: 
 const SUMMARY_MAX = 400;
 
 /** fan out children concurrently; collect summaries; named-skip on failure */
-export async function fanOut(specs: ChildSpec[], deps: SupervisorDeps, parentBudget: Partial<LoopBudget> = {}): Promise<{ reports: ChildReport[]; tokens: { in: number; out: number } }> {
+export async function fanOut(specs: ChildSpec[], deps: SupervisorDeps, parentBudget: Partial<LoopBudget> = {}, parentTrace?: TraceContext): Promise<{ reports: ChildReport[]; tokens: { in: number; out: number } }> {
   const t0 = Date.now();
   const parentFull: LoopBudget = { maxHops: 12, maxTokens: 200_000, wallMs: 10 * 60_000, ...parentBudget };
   const budgets = childBudgets(parentFull, specs.length, 0, 0);
@@ -73,6 +76,15 @@ export async function fanOut(specs: ChildSpec[], deps: SupervisorDeps, parentBud
           tools: deps.tools,
           ...(budgets[i] ? { budget: budgets[i] } : {}),
           hardTokenCap: true, // fan-out children: deliberate per-child caps stay hard (R3 decision 4)
+          ...(deps.telemetry ? {
+            telemetry: deps.telemetry,
+            trace: {
+              ...(parentTrace?.traceId !== undefined ? { traceId: parentTrace.traceId } : {}),
+              ...(parentTrace?.parentSpanId !== undefined ? { parentSpanId: parentTrace.parentSpanId } : {}),
+              sessionId: childId,
+              name: 'agent.child',
+            },
+          } : {}),
           onMessage: (msg, meta) => {
             void deps.storage.appendMessage({
               session_id: childId, role: msg.role, content: msg.content,
@@ -112,14 +124,14 @@ export function spawnTool(deps: SupervisorDeps, parentBudget: Partial<LoopBudget
       },
       required: ['goals'],
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const goals = (args['goals'] as Array<{ goal?: string; prompt?: string }>) ?? [];
       if (!Array.isArray(goals) || goals.length === 0) return 'error: goals[] required';
       const specs: ChildSpec[] = goals
         .filter((g): g is { goal: string; prompt: string } => typeof g.goal === 'string' && typeof g.prompt === 'string')
         .map((g) => ({ goal: g.goal, prompt: g.prompt }));
       if (specs.length === 0) return 'error: goals[] needs {goal, prompt} entries';
-      const { reports, tokens } = await fanOut(specs, deps, parentBudget);
+      const { reports, tokens } = await fanOut(specs, deps, parentBudget, ctx.trace);
       return JSON.stringify({ reports: reports.map((r) => ({ child: r.childId.slice(-6), ok: r.ok, summary: r.summary, tokens: r.tokens })), totalTokens: tokens }, null, 2);
     },
   };

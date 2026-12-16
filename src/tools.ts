@@ -11,6 +11,8 @@ export class PolicyRefusal extends Error {
   }
 }
 
+import type { TraceContext } from './telemetry/hooks.ts';
+
 export interface ToolContext {
   signal: AbortSignal | undefined;
   /** which session invoked (persistence/provenance in Stage 4 wiring) */
@@ -18,6 +20,8 @@ export interface ToolContext {
   /** epoch ms the tool should have returned by (the loop's wall, minus the final-answer reserve when one is kept);
    *  absent when the caller runs the tool outside a loop */
   deadlineAt?: number;
+  /** wave 0: set when the run has telemetry — a run this tool starts (a sub-agent) passes it on to join the trace */
+  trace?: TraceContext;
 }
 
 export interface ToolDef {

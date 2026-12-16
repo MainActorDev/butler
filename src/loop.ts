@@ -62,7 +62,7 @@ export interface LoopTool {
   parameters: Record<string, unknown>;
   /** the handler: may throw — the error becomes the observation. `deadlineAt` (epoch ms): when the tool should have
    *  returned — the wall, or the wall minus the final-answer reserve when the caller keeps one. */
-  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined; deadlineAt?: number }): Promise<string>;
+  execute(args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined; deadlineAt?: number; trace?: TraceContext }): Promise<string>;
 }
 
 /** Opt-in: when the work time runs out, one last model call (no tools) writes the turn's answer instead of the loop
@@ -257,7 +257,8 @@ async function runLoopInner(systemPrompt: string, userMessage: string, deps: Loo
       failed = true;
       status = 'denied';
     } else {
-      try { obs = await tool.execute(before.value.args, { signal: deps.signal ?? undefined, deadlineAt: workAt }); }
+      // `trace`: a run started by this tool (agent.spawn) joins this trace under the tool's span
+      try { obs = await tool.execute(before.value.args, { signal: deps.signal ?? undefined, deadlineAt: workAt, trace: rt.child({ parentSpanId: spanId }) }); }
       catch (err) { obs = `error: ${err instanceof Error ? err.message : String(err)}`; failed = true; status = 'error'; }
       const after = await intercept<ToolResultValue, { result: string }>(tel.interceptors, 'afterToolCall', ctx, { tool: call.function.name, args: before.value.args, result: obs, isError: failed }, (c, m) => ({ ...c, result: m.result }));
       decisions = [...decisions, ...after.notes];

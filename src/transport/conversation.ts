@@ -16,6 +16,7 @@ import { toolFromRegistry } from './loop-adapter.ts';
 import { notesBlockFor } from '../profile/profile.ts';
 import { cosine } from '../embeddings/index.ts';
 import type { EmbeddingProvider } from '../embeddings/index.ts';
+import type { Telemetry } from '../telemetry/hooks.ts';
 
 /** A picture riding a user message: base64 bytes + mime type (+ the file name, for placeholders and the UI). */
 export interface ImageInput { data: string; mimeType: string; name?: string }
@@ -68,6 +69,8 @@ export function publicMessage<T extends { id: string; parts_json?: string | null
 }
 
 export interface ConversationDeps {
+  /** wave 0: each turn is a run in the telemetry (name 'chat.turn', session = the conversation session) */
+  telemetry?: Telemetry;
   /** R3-S5: durable engine — when set, turns ride the event log (single-writer rule) */
   sink?: EventSink;
   /** R3-S5: provider context window for the usage meter (default 200k) */
@@ -501,6 +504,7 @@ export async function registerConversationApi(app: FastifyInstance, deps: Conver
       let saved: Promise<void> = Promise.resolve();
       const loopDeps: Parameters<typeof runLoop>[2] = {
         sessionKey: id, // R2-F4: per-session claude --resume isolation
+        ...(deps.telemetry ? { telemetry: deps.telemetry, trace: { sessionId: id, name: 'chat.turn' } } : {}),
         ...(imageParts.length ? { images: imageParts } : {}),
         ...(deps.maxImagesPerTurn !== undefined ? { maxImagesPerTurn: deps.maxImagesPerTurn } : {}),
         // prior turns only — the current message rides as userMessage; a
