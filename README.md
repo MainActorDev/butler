@@ -115,6 +115,14 @@ curl -X POST localhost:8790/api/agent/sessions/<id>/messages \
   -H 'content-type: application/json' -d '{"content":"draft a spec from the tickets"}'
 ```
 
+## Telemetry (wave 0)
+
+Turn on `createTelemetry({ projectId, observers, interceptors, prices })` and
+every run reports its model calls, tool calls, tokens and cost to observers
+(a local sqlite trace store + cost ledger, an OTLP collector). Interceptors can
+allow, deny or modify each model and tool call, and fail closed. No message
+text ever enters telemetry. Off by default; see `docs/telemetry.md`.
+
 ## Design invariants
 
 - **Dependency direction is one way.** Consumers import Butler; Butler never
@@ -171,6 +179,7 @@ one tool set, every surface.
 | `docs/api.md` | The package surface with runnable snippets |
 | `docs/consumers.md` | The adoption contract (what you bring / what you get) |
 | `docs/drills.md` | Live verification log (condition 3: glm-5.3-flash) |
+| `docs/telemetry.md` | Wave 0: run/model/tool events, hooks, cost ledger, OTLP export |
 | `ROADMAP.md` | Deferred machinery (orchestration L2 seams + triggers, embeddings, postgres, MCP stdio) |
 
 Plan of record: `plans/20261001T035356Z-agentic-infrastructure-core-plan.md`

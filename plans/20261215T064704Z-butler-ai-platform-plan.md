@@ -2,7 +2,7 @@
 
 - Source brainstorm: `brainstorm/20261215T064704Z-butler-ai-platform.md` (revision 8)
 - Created: 2026-12-16T03:56:49Z
-- Status: **r2 — reviewed (review pass 1: 10 findings, all fixed in r2; pass 2 on the r1→r2 diff: no new findings)** — ready for implementation, awaiting operator go
+- Status: **r3 — implemented** on branch `wt/wave0-spine` (operator "go", 2026-12-16); PR awaiting operator merge. r2 was the reviewed revision; r3 only records the build below.
 - Review: `reviews/20261215T064704Z-butler-ai-platform-plan-review.md`
 - Repo: `MainActorDev/butler`, base `main` @ `c535a2f`
 
@@ -196,3 +196,26 @@ Order is dependency order: S2 needs S1's `served`/usage; S3 needs S2; S4's sqlit
 ## Revision history
 - r1 (2026-12-16T03:56Z): draft.
 - r2: review pass 1 fixes F1–F10 (see review file); pass 2 on the diff found nothing new.
+- r3: implementation record (no change to scope).
+
+## Implementation record (r3)
+
+Deviations from r2, each an engineering choice inside the accepted scope:
+| r2 said | Built | Why |
+|---|---|---|
+| `butler_spans.kind CHECK(...)` | no CHECK | a later span kind (wave 1 approvals) would otherwise need a table rebuild |
+| `MockProvider` reports `served.model = 'mock'` | `'mock-model'` | that is the mock's existing `model` name; one name everywhere |
+| a `workflow.run` span (no event types listed) | `workflow.start` / `workflow.end` events, status `ok` / `error` / `paused` | the span needs events like every other span |
+| reads `runs()` / `run(runId)` | `traces()` (root spans with trace totals) / `trace(traceId)` (tree) | a trace is the unit a reader opens; child runs live inside it |
+| supervisor receives parent context | `LoopTool`/`ToolContext` gain `trace`; `fanOut(…, parentTrace)` | the spawn tool is where the parent span is known |
+
+Found by the tests during the build: a root run recorded itself as its own parent (a default parameter
+applied to an explicit `undefined`); fixed in `RunTrace.envelope` before commit.
+
+Deliberate-break round (each turned a test red, then restored): observer try/catch removed; unknown decision
+treated as allow; price from the first chain member; unpriced written as 0; tool args text on the start event;
+children given a fresh trace; workflow trace not derived from the run id; before-model `modify` ignored;
+Anthropic `promptTokens` back to input only — 9 of 9 red.
+
+Unrelated flake seen once: `test/watch.test.ts` (filesystem watcher, untouched by this branch) failed in one
+full-suite run under load and passed 3 of 3 alone and in later full runs.
